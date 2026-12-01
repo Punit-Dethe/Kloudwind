@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::Result;
-use cloudwind_core::{decrypt, LibraryKey};
+use cloudwind_core::{decrypt, LibraryKey, DELIVERY_FILES};
 
 use crate::{
     drops::{DropItem, DropMode, DropStore},
@@ -17,6 +17,8 @@ use crate::{
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub synced: Vec<PathBuf>,
+    /// Non-media files backed up into `files_dir` pulled from the cloud inbox.
+    pub synced_files: Vec<PathBuf>,
     /// Files delivered via Send to PC ("Save to PC" or "Quick Send") pulled from the cloud inbox.
     pub drops: Vec<DropItem>,
     /// Already had these bytes (same SHA-256): acknowledged without storing a second copy.
@@ -24,6 +26,14 @@ pub struct Report {
     /// Skipped this run because an earlier attempt failed and its backoff hasn't elapsed.
     pub backed_off: usize,
     pub failed: Vec<(String, String)>,
+}
+
+/// Default folder for non-media Files Backup: `<Documents>/Cloudwind`.
+pub fn default_files_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        return PathBuf::from(home).join("Documents").join("Cloudwind");
+    }
+    PathBuf::from("Cloudwind-Files")
 }
 
 const MAX_NAME_BYTES: usize = 200;
@@ -64,6 +74,29 @@ pub fn safe_folder(folder: &str) -> Option<String> {
         s = s.trim_end_matches(['.', ' ']).to_string();
     }
     if s.is_empty() { None } else { Some(s) }
+}
+
+/// A multi-level relative folder path safe on Windows/macOS/Linux (cannot traverse with `..`,
+/// cannot use drive prefixes or hidden dot-dirs, caps depth at 12 segments). Used for Files Backup
+/// so nested document/project hierarchies are preserved on the PC.
+pub fn safe_nested_folder(folder: &str) -> Option<PathBuf> {
+    const MAX_DEPTH: usize = 12;
+    let mut rel = PathBuf::new();
+    let mut depth = 0usize;
+    for raw in folder.split(['/', '\\']) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            continue;
+        }
+        if let Some(clean) = safe_folder(trimmed) {
+            rel.push(clean);
+            depth += 1;
+            if depth >= MAX_DEPTH {
+                break;
+            }
+        }
+    }
+    if depth == 0 { None } else { Some(rel) }
 }
 
 /// A file name that is safe on Windows, macOS and Linux and can't escape the library folder.
@@ -120,14 +153,16 @@ fn now() -> u64 {
 /// then write a receipt. A file is never visible in `library` until it verifies.
 #[allow(dead_code)]
 pub fn run(inbox: &dyn Inbox, key: &LibraryKey, library: &Path, state: &State, organize_by_folder: bool) -> Result<Report> {
-    run_with_drops(inbox, key, library, state, organize_by_folder, None)
+    run_with_routes(inbox, key, library, None, state, organize_by_folder, None)
 }
 
-/// Like [`run`], also routing Send-to-PC (`delivery = "save" | "quick"`) items into `drops`.
-pub fn run_with_drops(
+/// Like [`run`], also routing non-media Files Backup (`delivery = "files"`) into `files_dir`
+/// and Send-to-PC (`delivery = "save" | "quick"`) into `drops`.
+pub fn run_with_routes(
     inbox: &dyn Inbox,
     key: &LibraryKey,
     library: &Path,
+    files_dir: Option<&Path>,
     state: &State,
     organize_by_folder: bool,
     drops: Option<(&DropStore, &Path)>,
@@ -139,12 +174,16 @@ pub fn run_with_drops(
             report.backed_off += 1;
             continue;
         }
-        match pull_one(inbox, key, library, state, &id, organize_by_folder, drops) {
+        match pull_one(inbox, key, library, files_dir, state, &id, organize_by_folder, drops) {
             Ok(Pulled::Library(Some(p))) => {
                 state.clear_failure(&id);
                 report.synced.push(p);
             }
-            Ok(Pulled::Library(None)) => {
+            Ok(Pulled::Files(Some(p))) => {
+                state.clear_failure(&id);
+                report.synced_files.push(p);
+            }
+            Ok(Pulled::Library(None)) | Ok(Pulled::Files(None)) => {
                 state.clear_failure(&id);
                 report.duplicates += 1;
             }
@@ -174,32 +213,88 @@ pub fn place(
     modified: Option<u64>,
     sha256: &str,
 ) -> Result<Option<PathBuf>> {
+    place_into(library, state, tmp, name, folder, organize_by_folder, modified, sha256, false)
+}
+
+/// Same as [`place`], but for non-media Files Backup: lands in `files_dir` (with the same optional
+/// 1-level subfolder layout) and deduplicates via `seen_files.txt`.
+pub fn place_file(
+    files_dir: &Path,
+    state: &State,
+    tmp: &Path,
+    name: &str,
+    folder: Option<&str>,
+    organize_by_folder: bool,
+    modified: Option<u64>,
+    sha256: &str,
+) -> Result<Option<PathBuf>> {
+    place_into(files_dir, state, tmp, name, folder, organize_by_folder, modified, sha256, true)
+}
+
+fn place_into(
+    root: &Path,
+    state: &State,
+    tmp: &Path,
+    name: &str,
+    folder: Option<&str>,
+    organize_by_folder: bool,
+    modified: Option<u64>,
+    sha256: &str,
+    is_files_backup: bool,
+) -> Result<Option<PathBuf>> {
     // Choosing a free name and moving into it must be one step: otherwise a cloud pull and a direct
     // arrival with the same file name could pick the same path and one would replace the other.
     static PLACING: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = PLACING.lock().unwrap_or_else(|e| e.into_inner());
-    if !state.claim(sha256)? {
+    let claimed = if is_files_backup {
+        state.claim_file(sha256)?
+    } else {
+        state.claim(sha256)?
+    };
+    if !claimed {
         let _ = fs::remove_file(tmp);
         return Ok(None);
     }
+    let unclaim = || {
+        if is_files_backup {
+            state.unclaim_file(sha256);
+        } else {
+            state.unclaim(sha256);
+        }
+    };
     let target_dir = if organize_by_folder {
-        match folder.and_then(safe_folder) {
+        let sub_path: Option<PathBuf> = if is_files_backup {
+            folder.and_then(safe_nested_folder)
+        } else {
+            folder.and_then(safe_folder).map(PathBuf::from)
+        };
+        match sub_path {
             Some(sub) => {
-                let d = library.join(sub);
+                let d = root.join(sub);
                 if let Err(e) = fs::create_dir_all(&d) {
-                    state.unclaim(sha256);
+                    unclaim();
                     return Err(e.into());
                 }
                 d
             }
-            None => library.to_path_buf(),
+            None => {
+                if let Err(e) = fs::create_dir_all(root) {
+                    unclaim();
+                    return Err(e.into());
+                }
+                root.to_path_buf()
+            }
         }
     } else {
-        library.to_path_buf()
+        if let Err(e) = fs::create_dir_all(root) {
+            unclaim();
+            return Err(e.into());
+        }
+        root.to_path_buf()
     };
     let dest = unique_path(&target_dir, &safe_name(name));
     if let Err(e) = move_file(tmp, &dest, sha256) {
-        state.unclaim(sha256);
+        unclaim();
         return Err(e);
     }
     if let Some(t) = modified {
@@ -228,13 +323,16 @@ pub(crate) fn move_file(from: &Path, to: &Path, sha256: &str) -> Result<()> {
 
 enum Pulled {
     Library(Option<PathBuf>),
+    Files(Option<PathBuf>),
     Drop(DropItem),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pull_one(
     inbox: &dyn Inbox,
     key: &LibraryKey,
     library: &Path,
+    files_dir: Option<&Path>,
     state: &State,
     id: &str,
     organize_by_folder: bool,
@@ -260,6 +358,10 @@ fn pull_one(
     let result = if let (Some(mode), Some((store, recv_dir))) = (DropMode::parse(meta.delivery.as_deref()), drops) {
         let item = store.place(recv_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256)?;
         Pulled::Drop(item)
+    } else if meta.delivery.as_deref() == Some(DELIVERY_FILES) {
+        let target = files_dir.map(PathBuf::from).unwrap_or_else(default_files_dir);
+        let stored = place_file(&target, state, &tmp, &meta.name, meta.folder.as_deref(), organize_by_folder, meta.modified, &meta.sha256)?;
+        Pulled::Files(stored)
     } else {
         let stored = place(library, state, &tmp, &meta.name, meta.folder.as_deref(), organize_by_folder, meta.modified, &meta.sha256)?;
         Pulled::Library(stored)
@@ -400,6 +502,16 @@ mod tests {
         assert_eq!(safe_folder("CON").as_deref(), Some("_CON"));
         assert_eq!(safe_folder("Work: 2026?").as_deref(), Some("Work_ 2026_"));
         assert_eq!(safe_folder("   "), None);
+
+        assert_eq!(
+            safe_nested_folder("Documents/Work/2026/Taxes"),
+            Some(PathBuf::from("Documents").join("Work").join("2026").join("Taxes"))
+        );
+        assert_eq!(
+            safe_nested_folder("../../Documents/CON/.hidden/Sub:1"),
+            Some(PathBuf::from("Documents").join("_CON").join("hidden").join("Sub_1"))
+        );
+        assert_eq!(safe_nested_folder("../.."), None);
     }
 
     #[test]
@@ -413,7 +525,7 @@ mod tests {
 
         // First back up a photo so its hash is in `seen.txt`.
         upload(&e.inbox, &key, "pic.jpg", b"same bytes");
-        let r0 = run_with_drops(&e.inbox, &key, &e.lib, &e.state, true, Some((&drops, &recv))).unwrap();
+        let r0 = run_with_routes(&e.inbox, &key, &e.lib, None, &e.state, true, Some((&drops, &recv))).unwrap();
         assert_eq!(r0.synced.len(), 1);
         assert!(r0.drops.is_empty());
 
@@ -426,12 +538,20 @@ mod tests {
         encrypt_with_delivery(&key, "note.pdf", None, Some(DELIVERY_QUICK), None, || Ok(&b"temp pdf"[..]), &mut ct_quick).unwrap();
         let id_quick = e.inbox.put(&ct_quick).unwrap();
 
-        let r1 = run_with_drops(&e.inbox, &key, &e.lib, &e.state, true, Some((&drops, &recv))).unwrap();
+        let files_dir = e._d.path().join("Documents").join("Cloudwind");
+        let mut ct_doc = Vec::new();
+        encrypt_with_delivery(&key, "tax.pdf", Some("Documents/Work/2026"), Some(DELIVERY_FILES), None, || Ok(&b"pdf data"[..]), &mut ct_doc).unwrap();
+        let id_doc = e.inbox.put(&ct_doc).unwrap();
+
+        let r1 = run_with_routes(&e.inbox, &key, &e.lib, Some(&files_dir), &e.state, true, Some((&drops, &recv))).unwrap();
         assert!(r1.synced.is_empty());
+        assert_eq!(r1.synced_files.len(), 1);
         assert_eq!(r1.drops.len(), 2);
         assert!(recv.join("pic.jpg").exists());
         assert!(recv.join("Temp").join("note.pdf").exists());
+        assert!(files_dir.join("Documents").join("Work").join("2026").join("tax.pdf").exists());
         assert!(e.inbox.root.join(format!("{id_save}.synced.json")).exists());
         assert!(e.inbox.root.join(format!("{id_quick}.synced.json")).exists());
+        assert!(e.inbox.root.join(format!("{id_doc}.synced.json")).exists());
     }
 }

@@ -98,6 +98,7 @@ impl std::fmt::Debug for LibraryKey {
 /// `None` (default) is normal photo-library backup.
 pub const DELIVERY_SAVE: &str = "save";
 pub const DELIVERY_QUICK: &str = "quick";
+pub const DELIVERY_FILES: &str = "files";
 
 /// Metadata stored (encrypted) inside every file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

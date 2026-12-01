@@ -25,7 +25,7 @@ fun lanAuthToken(key: ByteArray): String {
     return Crypto.hex(mac.doFinal("cloudwind/lan-auth/v1".toByteArray()))
 }
 
-@Serializable data class LanPlanItem(val id: String, val sha256: String, val size: Long, val object_id: String? = null)
+@Serializable data class LanPlanItem(val id: String, val sha256: String, val size: Long, val object_id: String? = null, val delivery: String? = null)
 @Serializable data class LanWant(val id: String, val offset: Long = 0)
 @Serializable data class LanPlan(val have: List<String> = emptyList(), val cloud: List<String> = emptyList(), val want: List<LanWant> = emptyList())
 @Serializable private data class LanPlanRequest(val items: List<LanPlanItem>)

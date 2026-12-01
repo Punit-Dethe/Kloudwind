@@ -335,6 +335,10 @@ data class HomeActions(
     val addFolder: (String) -> Unit = {},
     val removeFolder: (String) -> Unit = {},
     val pickFolder: () -> Unit = {},
+    val addFileFolder: (String) -> Unit = {},
+    val removeFileFolder: (String) -> Unit = {},
+    val pickFileFolder: () -> Unit = {},
+    val allowAllFiles: () -> Unit = {},
     val allFolders: (Boolean) -> Unit = {},
     val batterySettings: () -> Unit = {},
     val phoneSteps: () -> Unit = {},
@@ -362,6 +366,9 @@ fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
     val folderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) vm.addSafTreeUri(uri)
     }
+    val fileFolderPickerLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) vm.addSafFileTreeUri(uri)
+    }
 
     HomeScreen(
         ui = ui,
@@ -383,6 +390,10 @@ fun Home(vm: MainViewModel, ui: UiState, onToggleTheme: () -> Unit = {}) {
             addFolder = vm::addFolder,
             removeFolder = vm::removeFolder,
             pickFolder = { folderPickerLauncher.launch(null) },
+            addFileFolder = vm::addFileFolder,
+            removeFileFolder = vm::removeFileFolder,
+            pickFileFolder = { fileFolderPickerLauncher.launch(null) },
+            allowAllFiles = { ctx.startActivity(FileAccess.settingsIntent(ctx)) },
             allFolders = vm::setAllFolders,
             batterySettings = { ctx.startActivity(Intent(AndroidSettings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
             phoneSteps = { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dontkillmyapp.com"))) },
@@ -588,7 +599,9 @@ fun HomeScreen(
                             AppTab.FOLDERS -> FoldersTab(
                                 ui = ui,
                                 a = a,
-                                onSelectFolder = { folder -> activeSheet = ActiveSheet.FolderDetail(folder.path) },
+                                onSelectFolder = { folder ->
+                                    activeSheet = ActiveSheet.FolderDetail(folder.path, isFiles = folder.isFiles)
+                                },
                             )
                             AppTab.SETTINGS -> RulesTab(
                                 ui = ui,

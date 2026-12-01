@@ -133,6 +133,37 @@ class Settings(context: Context) {
         sp.edit().putStringSet("saf_folders", encoded).apply()
     }
 
+    // ---- non-media Files Backup folder selection + custom SAF file folders ----
+    var selectedFileFolders: Set<String>
+        get() = folderSet("selected_file_folders").map { FolderSelection.norm(it) }.filter { it.isNotEmpty() }.toSet()
+        set(v) = sp.edit().putStringSet("selected_file_folders", v.map { FolderSelection.norm(it) }.filter { it.isNotEmpty() }.toSet()).apply()
+
+    fun isFileFolderSelected(relPath: String): Boolean =
+        FolderSelection.norm(relPath) in selectedFileFolders
+
+    fun safFileFolders(): Map<String, String> =
+        folderSet("saf_file_folders").mapNotNull { entry ->
+            val idx = entry.indexOf('|')
+            if (idx <= 0 || idx >= entry.lastIndex) null
+            else FolderSelection.norm(entry.substring(0, idx)) to entry.substring(idx + 1)
+        }.toMap()
+
+    fun addSafFileFolder(relPath: String, treeUri: String) {
+        val n = FolderSelection.norm(relPath)
+        if (n.isEmpty()) return
+        val map = safFileFolders().toMutableMap()
+        map[n] = treeUri
+        sp.edit().putStringSet("saf_file_folders", map.entries.map { (k, v) -> "$k|$v" }.toSet()).apply()
+    }
+
+    fun removeSafFileFolder(relPath: String) {
+        val n = FolderSelection.norm(relPath)
+        val map = safFileFolders().toMutableMap()
+        if (map.remove(n) != null) {
+            sp.edit().putStringSet("saf_file_folders", map.entries.map { (k, v) -> "$k|$v" }.toSet()).apply()
+        }
+    }
+
     // ---- custom PC destination subfolder per phone folder (e.g. WhatsApp Images + Video -> "WhatsApp") ----
     fun pcFolders(): Map<String, String> =
         folderSet("pc_folders").mapNotNull { entry ->

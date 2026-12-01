@@ -17,7 +17,7 @@ use std::{
 };
 
 use anyhow::{anyhow, bail, Context, Result};
-use cloudwind_core::{base64, hash_reader, LibraryKey};
+use cloudwind_core::{base64, hash_reader, LibraryKey, DELIVERY_FILES};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -92,6 +92,9 @@ pub struct PlanItem {
     /// The cloud object this file was already uploaded as, if any.
     #[serde(default)]
     pub object_id: Option<String>,
+    /// Optional delivery mode (`"files"` for non-media Files Backup).
+    #[serde(default)]
+    pub delivery: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +159,7 @@ pub struct Lan {
     runtime: Option<Arc<Runtime>>,
     drops: Option<Arc<DropStore>>,
     receive_dir: Option<PathBuf>,
+    files_dir: Option<PathBuf>,
 }
 
 /// Releases ownership when a transfer ends, but only if it still owns the slot.
@@ -187,6 +191,7 @@ impl Lan {
             runtime: None,
             drops: None,
             receive_dir: None,
+            files_dir: None,
         }
     }
 
@@ -198,6 +203,11 @@ impl Lan {
     pub fn with_drops(mut self, drops: Arc<DropStore>, receive_dir: PathBuf) -> Self {
         self.drops = Some(drops);
         self.receive_dir = Some(receive_dir);
+        self
+    }
+
+    pub fn with_files_dir(mut self, files_dir: PathBuf) -> Self {
+        self.files_dir = Some(files_dir);
         self
     }
 
@@ -239,6 +249,7 @@ impl Lan {
         ids
     }
 
+    #[cfg(test)]
     fn part_len(&self, sha: &str) -> u64 {
         fs::metadata(self.state.lan_part_path(sha)).map(|m| m.len()).unwrap_or(0)
     }
@@ -256,13 +267,24 @@ impl Lan {
             if !valid_sha(&it.sha256) {
                 continue;
             }
-            if self.state.has_seen(&it.sha256) {
+            let is_files = it.delivery.as_deref() == Some(DELIVERY_FILES);
+            let seen = if is_files {
+                self.state.has_seen_file(&it.sha256)
+            } else {
+                self.state.has_seen(&it.sha256)
+            };
+            if seen {
                 self.cloud_done(it.object_id.as_deref());
                 r.have.push(it.id.clone());
             } else if it.object_id.as_ref().is_some_and(|o| in_cloud.contains(o)) {
                 r.cloud.push(it.id.clone());
             } else {
-                let offset = self.part_len(&it.sha256);
+                let part = if is_files {
+                    self.state.lan_file_part_path(&it.sha256)
+                } else {
+                    self.state.lan_part_path(&it.sha256)
+                };
+                let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
                 r.want.push(Want { id: it.id.clone(), offset: if offset <= it.size { offset } else { 0 } });
             }
         }
@@ -302,12 +324,22 @@ impl Lan {
             bail!("bad hash");
         }
         let drop_mode = DropMode::parse(delivery);
-        if drop_mode.is_none() && self.state.has_seen(sha256) {
-            self.cloud_done(object);
-            return Ok(Received::Stored { path: None });
+        let is_files = delivery == Some(DELIVERY_FILES);
+        if drop_mode.is_none() {
+            let already = if is_files {
+                self.state.has_seen_file(sha256)
+            } else {
+                self.state.has_seen(sha256)
+            };
+            if already {
+                self.cloud_done(object);
+                return Ok(Received::Stored { path: None });
+            }
         }
         let flight_key = if drop_mode.is_some() {
             format!("drop:{sha256}")
+        } else if is_files {
+            format!("file:{sha256}")
         } else {
             sha256.to_string()
         };
@@ -316,6 +348,8 @@ impl Lan {
 
         let part = if drop_mode.is_some() {
             self.state.lan_drop_part_path(sha256)
+        } else if is_files {
+            self.state.lan_file_part_path(sha256)
         } else {
             self.state.lan_part_path(sha256)
         };
@@ -369,6 +403,39 @@ impl Lan {
             self.cloud_done(object);
             crate::runtime::trim_memory();
             return Ok(Received::Stored { path: Some(entry.path) });
+        }
+
+        if is_files {
+            let files_root = self
+                .runtime
+                .as_ref()
+                .map(|r| r.files_dir())
+                .or_else(|| self.files_dir.clone())
+                .unwrap_or_else(sync::default_files_dir);
+            let organize = self.runtime.as_ref().map(|r| r.organize_by_folder()).unwrap_or(true);
+            let stored = sync::place_file(&files_root, &self.state, &part, name, folder, organize, modified, sha256)?;
+            match &stored {
+                Some(p) => {
+                    println!("received {} (direct, files)", p.display());
+                    if let Some(rt) = &self.runtime {
+                        let label = p
+                            .strip_prefix(&files_root)
+                            .ok()
+                            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                            .unwrap_or_else(|| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| name.to_string()));
+                        rt.record_direct(&label, false);
+                    }
+                }
+                None => {
+                    println!("received {name} (direct, files, already had it)");
+                    if let Some(rt) = &self.runtime {
+                        rt.record_direct(name, true);
+                    }
+                }
+            }
+            self.cloud_done(object);
+            crate::runtime::trim_memory();
+            return Ok(Received::Stored { path: stored });
         }
 
         let lib = self.runtime.as_ref().map(|r| r.library_path()).unwrap_or_else(|| self.library.clone());
@@ -562,10 +629,10 @@ mod tests {
         e.cloud.pending.lock().unwrap().insert("obj-b".into());
 
         let items = vec![
-            PlanItem { id: "1".into(), sha256: sha(&a), size: a.len() as u64, object_id: Some("obj-a".into()) },
-            PlanItem { id: "2".into(), sha256: sha(&b), size: b.len() as u64, object_id: Some("obj-b".into()) },
-            PlanItem { id: "3".into(), sha256: sha(&c), size: c.len() as u64, object_id: None },
-            PlanItem { id: "4".into(), sha256: "../../etc".into(), size: 1, object_id: None },
+            PlanItem { id: "1".into(), sha256: sha(&a), size: a.len() as u64, object_id: Some("obj-a".into()), delivery: None },
+            PlanItem { id: "2".into(), sha256: sha(&b), size: b.len() as u64, object_id: Some("obj-b".into()), delivery: None },
+            PlanItem { id: "3".into(), sha256: sha(&c), size: c.len() as u64, object_id: None, delivery: None },
+            PlanItem { id: "4".into(), sha256: "../../etc".into(), size: 1, object_id: None, delivery: None },
         ];
         let r = e.lan.plan(&items);
         assert_eq!(r.have, vec!["1"]);
@@ -594,7 +661,7 @@ mod tests {
         let r = e.lan.receive(&s, 300_000, 0, "v.mp4", None, None, None, &mut Cursor::new(&data[..100_000])).unwrap();
         assert_eq!(r, Received::Progress { have: 100_000 });
         // The plan now tells the phone where to continue.
-        let plan = e.lan.plan(&[PlanItem { id: "9".into(), sha256: s.clone(), size: 300_000, object_id: None }]);
+        let plan = e.lan.plan(&[PlanItem { id: "9".into(), sha256: s.clone(), size: 300_000, object_id: None, delivery: None }]);
         assert_eq!(plan.want, vec![Want { id: "9".into(), offset: 100_000 }]);
         // A wrong offset is refused with the truth.
         let r = e.lan.receive(&s, 300_000, 50_000, "v.mp4", None, None, None, &mut Cursor::new(&data[50_000..])).unwrap();
@@ -704,5 +771,29 @@ mod tests {
             .unwrap();
         assert_eq!(r_quick, Received::Stored { path: Some(recv.join("Temp").join("shot.png")) });
         assert_eq!(drops.quick_count(86_400), 1);
+    }
+
+    #[test]
+    fn direct_files_backup_routes_to_files_dir_with_subfolders_and_own_dedup() {
+        let d = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::load(&d.path().join("state")).unwrap());
+        let lib = d.path().join("photos");
+        let files_dir = d.path().join("Documents").join("Cloudwind");
+        fs::create_dir_all(&lib).unwrap();
+        let lan = Lan::new(lib.clone(), state, &LibraryKey::generate(), None).with_files_dir(files_dir.clone());
+
+        let doc = b"quarterly report pdf".to_vec();
+        let s = sha(&doc);
+        let plan0 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s.clone(), size: doc.len() as u64, object_id: None, delivery: Some("files".into()) }]);
+        assert_eq!(plan0.want.len(), 1);
+
+        let r = lan
+            .receive_with_delivery(&s, doc.len() as u64, 0, "Q4.pdf", Some("Documents/Finance/2026"), Some("files"), None, None, &mut Cursor::new(&doc))
+            .unwrap();
+        assert_eq!(r, Received::Stored { path: Some(files_dir.join("Documents").join("Finance").join("2026").join("Q4.pdf")) });
+        assert!(!lib.join("Documents").exists());
+
+        let plan1 = lan.plan(&[PlanItem { id: "f1".into(), sha256: s, size: doc.len() as u64, object_id: None, delivery: Some("files".into()) }]);
+        assert_eq!(plan1.have, vec!["f1"]);
     }
 }

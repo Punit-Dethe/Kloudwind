@@ -30,6 +30,7 @@ data class FolderRow(
     val displayName: String = FolderSelection.displayName(path),
     val selected: Boolean = true,
     val isSaf: Boolean = false,
+    val isFiles: Boolean = false,
     val pcFolder: String = FolderSelection.defaultPcFolder(path, displayName),
 )
 
@@ -57,6 +58,11 @@ data class UiState(
     val folders: List<FolderRow> = emptyList(),
     /** Auto-discovered photo/video folders on this phone not yet selected for backup. */
     val availableFolders: List<FolderRow> = emptyList(),
+    /** Selected non-media Files Backup folders. */
+    val fileFolders: List<FolderRow> = emptyList(),
+    /** Auto-discovered non-media folders on this phone not yet selected. */
+    val availableFileFolders: List<FolderRow> = emptyList(),
+    val allFilesAccess: Boolean = false,
     val allFolders: Boolean = false,
     /** Persistent backup history with cached preview thumbnail references. */
     val history: List<HistoryItem> = emptyList(),
@@ -108,7 +114,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 p
             }
             val counts = db.counts()
-            val dbByPath = db.folderStats().associateBy { FolderSelection.norm(it.path) }
+            val dbByPath = db.folderStats(Photo.KIND_MEDIA).associateBy { FolderSelection.norm(it.path) }
+            val dbFilesByPath = db.folderStats(Photo.KIND_FILES).associateBy { FolderSelection.norm(it.path) }
+            val allFilesAccess = FileAccess.hasAllFilesAccess()
             val historyRows = db.historyList(HistoryLogic.MAX_THUMBS)
             val thumbDir = ThumbCache.dir(app).absolutePath
             val folderThumbs = LinkedHashMap<String, String>()
@@ -143,6 +151,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                         lastError = settings.lastError,
                         inboxFull = settings.inboxFull, notice = settings.notice, maxObjectBytes = settings.maxObjectBytes,
                         access = access,
+                        allFilesAccess = allFilesAccess,
                         lastRunAt = settings.lastRunAt, pairedAt = settings.pairedAt,
                         nowSecs = System.currentTimeMillis() / 1000,
                         batteryUnrestricted = batteryUnrestricted,
@@ -183,6 +192,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val availableRows = allRows.filter { !it.selected && it.count > 0 }
                 .sortedWith(compareByDescending<FolderRow> { it.count }.thenBy { it.displayName.lowercase() })
 
+            // Non-media Files Backup folders (auto-discovered via All Files Access + custom SAF folders).
+            val discoveredFiles = FileScanner.discoverFileFolders(app, settings)
+            val discoveredFilesByPath = discoveredFiles.associateBy { it.relPath }
+            val allFilePaths = linkedSetOf<String>()
+            discoveredFiles.forEach { allFilePaths += it.relPath }
+            allFilePaths += settings.selectedFileFolders
+            dbFilesByPath.keys.filter { it.isNotEmpty() }.forEach { allFilePaths += it }
+
+            val allFileRows = allFilePaths.map { normPath ->
+                val found = discoveredFilesByPath[normPath]
+                val st = dbFilesByPath[normPath]
+                val sel = settings.isFileFolderSelected(normPath)
+                val displayName = found?.displayName ?: FolderSelection.displayName(normPath)
+                FolderRow(
+                    path = normPath,
+                    count = maxOf(found?.itemCount ?: 0, st?.total ?: 0),
+                    homeOnly = settings.policyFor(normPath) == dev.cloudwind.core.Policy.HOME_ONLY,
+                    pending = st?.pending ?: 0,
+                    uploaded = st?.uploaded ?: 0,
+                    synced = st?.synced ?: 0,
+                    totalBytes = maxOf(found?.totalBytes ?: 0L, st?.totalBytes ?: 0L),
+                    displayName = displayName,
+                    selected = sel,
+                    isSaf = found?.isSaf ?: (normPath in settings.safFileFolders()),
+                    isFiles = true,
+                    pcFolder = settings.pcFolderFor(normPath, displayName),
+                )
+            }
+            val selectedFileRows = allFileRows.filter { it.selected }
+                .sortedWith(compareByDescending<FolderRow> { it.path.equals("Documents", ignoreCase = true) }.thenByDescending { it.count }.thenBy { it.displayName.lowercase() })
+            val availableFileRows = allFileRows.filter { !it.selected }
+                .sortedWith(compareByDescending<FolderRow> { it.path.equals("Documents", ignoreCase = true) }.thenByDescending { it.path.equals("Download", ignoreCase = true) }.thenByDescending { it.count }.thenBy { it.displayName.lowercase() })
+
             _state.update {
                 it.copy(
                     loaded = true,
@@ -196,6 +238,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     lastDirect = settings.lastDirect, lastCloud = settings.lastCloud, waiting = settings.waiting,
                     folders = selectedRows,
                     availableFolders = availableRows,
+                    fileFolders = selectedFileRows,
+                    availableFileFolders = availableFileRows,
+                    allFilesAccess = allFilesAccess,
                     history = historyRows,
                     thumbDirPath = thumbDir,
                     folderThumbs = folderThumbs,
@@ -362,6 +407,46 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun addFileFolder(relPath: String) {
+        val norm = FolderSelection.norm(relPath)
+        if (norm.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            settings.selectedFileFolders = settings.selectedFileFolders + norm
+            Scheduler.backUpNow(getApplication())
+            refresh()
+        }
+    }
+
+    fun removeFileFolder(relPath: String) {
+        val norm = FolderSelection.norm(relPath)
+        if (norm.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            settings.selectedFileFolders = settings.selectedFileFolders - norm
+            settings.removeSafFileFolder(norm)
+            db.removePendingInFolder(norm, kind = Photo.KIND_FILES)
+            refresh()
+        }
+    }
+
+    fun addSafFileTreeUri(treeUri: Uri) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            try {
+                app.contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: SecurityException) {}
+            val docId = try { DocumentsContract.getTreeDocumentId(treeUri) } catch (_: Exception) { null }
+            val norm = FolderSelection.relativePathFromTreeDocId(docId)
+            if (norm == null) {
+                message("Pick a specific folder instead of the storage root.")
+                return@launch
+            }
+            settings.addSafFileFolder(norm, treeUri.toString())
+            settings.selectedFileFolders = settings.selectedFileFolders + norm
+            Scheduler.backUpNow(app)
+            refresh()
+        }
+    }
+
     fun backUpNow() { Scheduler.backUpNow(getApplication()); message("Backing up…") }
 
     fun backUpOlder() {
@@ -387,8 +472,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val gone = mutableListOf<Long>()
         var changed = 0
         for (p in db.byState("synced")) {
-            // MediaStore.createTrashRequest only supports MediaStore URIs (SAF-only `.nomedia` files are kept untouched).
-            if (p.docUri != null) continue
+            // MediaStore.createTrashRequest only supports MediaStore photos/videos (Files Backup & SAF items are untouched).
+            if (p.isFileBackup || p.docUri != null) continue
             when (val now = MediaScanner.currentSize(resolver, p.mediaId, p.isVideo)) {
                 null -> gone += p.mediaId
                 p.size -> live += (p.mediaId to MediaScanner.uriFor(p.mediaId, p.isVideo))

@@ -64,10 +64,15 @@ object FolderSelection {
      * Stable negative ID for SAF-only documents (e.g. inside `.nomedia` folders) so they never
      * collide with positive Android MediaStore `_ID` values in `photos.db`.
      */
-    fun safMediaId(docUri: String): Long {
+    fun safMediaId(docUri: String): Long = stableNegativeId("saf:$docUri")
+
+    /** Stable negative ID for non-media Files Backup items (distinct namespace from SAF media). */
+    fun fileBackupId(key: String): Long = stableNegativeId("file:$key")
+
+    private fun stableNegativeId(input: String): Long {
         // FNV-1a 64-bit hash, forced strictly negative (< 0).
         var h = -3750763034362895579L // 0xcbf29ce484222325
-        for (b in docUri.toByteArray(Charsets.UTF_8)) {
+        for (b in input.toByteArray(Charsets.UTF_8)) {
             h = h xor (b.toLong() and 0xffL)
             h *= 1099511628211L
         }
@@ -95,6 +100,25 @@ object FolderSelection {
             .trimEnd('.', ' ')
             .trim()
         return cleaned.take(60).trimEnd('.', ' ')
+    }
+
+    /**
+     * Joins a base PC folder (e.g. `"Documents"`) with an optional nested relative subpath
+     * (e.g. `"Work/2026/Taxes"`) into a clean multi-level path `"Documents/Work/2026/Taxes"`.
+     */
+    fun nestedPcFolder(basePcFolder: String, subPath: String?): String {
+        val parts = ArrayList<String>()
+        sanitizePcFolder(basePcFolder).takeIf { it.isNotEmpty() }?.let { parts += it }
+        if (!subPath.isNullOrBlank()) {
+            for (seg in subPath.split('/', '\\')) {
+                val t = seg.trim()
+                if (t.isEmpty() || t == "." || t == "..") continue
+                val clean = sanitizePcFolder(t)
+                if (clean.isNotEmpty()) parts += clean
+                if (parts.size >= 12) break
+            }
+        }
+        return parts.joinToString("/")
     }
 
     /**
@@ -126,8 +150,28 @@ object FolderSelection {
         return ext in MEDIA_EXTS
     }
 
+    /** True for any real user file (skips hidden dot-files, trash placeholders, and in-progress downloads). */
+    fun isAnyBackupFile(name: String): Boolean {
+        if (name.isBlank() || name.startsWith(".")) return false
+        val lower = name.lowercase()
+        if (lower.startsWith(".trashed-") || lower.startsWith("trashed-")) return false
+        val ext = lower.substringAfterLast('.', "")
+        if (ext in TEMP_EXTS) return false
+        return true
+    }
+
+    /** True for non-media files (PDFs, docs, audio, notes, archives, etc.) — excludes photos/videos handled by Media. */
+    fun isNonMediaBackupFile(name: String, mime: String? = null): Boolean {
+        if (!isAnyBackupFile(name)) return false
+        return !isSupportedMedia(mime, name)
+    }
+
     private val MEDIA_EXTS = setOf(
         "jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "dng", "raw", "avif",
         "mp4", "mov", "mkv", "webm", "3gp", "m4v",
+    )
+
+    private val TEMP_EXTS = setOf(
+        "tmp", "temp", "part", "crdownload", "download", "partial",
     )
 }

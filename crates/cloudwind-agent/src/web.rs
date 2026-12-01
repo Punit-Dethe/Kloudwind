@@ -312,6 +312,16 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &
             open_target(&runtime.library_path().display().to_string());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
+        ("POST", "/api/open-files") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let dir = runtime.files_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            open_target(&dir.display().to_string());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
+        }
         ("POST", "/api/install") => {
             if !is_local_origin(origin.as_deref()) {
                 write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
@@ -346,9 +356,11 @@ mod tests {
         let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
         state.claim("a".repeat(64).as_str()).unwrap();
         let recv = d.path().join("Downloads").join("Cloudwind");
+        let files_dir = d.path().join("Documents").join("Cloudwind");
         let rt = Arc::new(Runtime::new(
             None,
             d.path().join("photos"),
+            files_dir.clone(),
             recv.clone(),
             86_400,
             47615,

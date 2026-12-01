@@ -67,6 +67,7 @@ pub struct StatusSnapshot {
     pub last_sync_error: Option<String>,
     pub last_hint_error: Option<String>,
     pub library: String,
+    pub files_dir: String,
     pub receive_dir: String,
     pub quick_send_count: usize,
     pub lan_port: u16,
@@ -88,6 +89,7 @@ pub struct SettingsSnapshot {
     pub sync_interval_secs: u64,
     pub organize_by_folder: bool,
     pub library: String,
+    pub files_dir: String,
     pub receive_dir: String,
     pub temp_dir: String,
     pub quick_send_ttl_secs: u64,
@@ -106,6 +108,7 @@ pub struct SettingsPatch {
     pub sync_interval_secs: Option<u64>,
     pub organize_by_folder: Option<bool>,
     pub library: Option<String>,
+    pub files_dir: Option<String>,
     pub receive_dir: Option<String>,
     pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
@@ -121,6 +124,7 @@ struct Live {
     session_cloud: u64,
     recent: VecDeque<ActivityEvent>,
     library: PathBuf,
+    files_dir: PathBuf,
     receive_dir: PathBuf,
     ui_port: u16,
 }
@@ -153,6 +157,7 @@ impl Runtime {
     pub fn new(
         config_path: Option<PathBuf>,
         library: PathBuf,
+        files_dir: PathBuf,
         receive_dir: PathBuf,
         quick_send_ttl_secs: u64,
         lan_port: u16,
@@ -185,6 +190,7 @@ impl Runtime {
                 session_cloud: 0,
                 recent: VecDeque::new(),
                 library,
+                files_dir,
                 receive_dir,
                 ui_port,
             }),
@@ -224,6 +230,10 @@ impl Runtime {
 
     pub fn library_path(&self) -> PathBuf {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).library.clone()
+    }
+
+    pub fn files_dir(&self) -> PathBuf {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).files_dir.clone()
     }
 
     pub fn receive_dir(&self) -> PathBuf {
@@ -322,6 +332,7 @@ impl Runtime {
             last_sync_error: g.last_sync_error.clone(),
             last_hint_error: g.last_hint_error.clone(),
             library: g.library.display().to_string(),
+            files_dir: g.files_dir.display().to_string(),
             receive_dir: g.receive_dir.display().to_string(),
             quick_send_count,
             lan_port: self.lan_port,
@@ -345,6 +356,7 @@ impl Runtime {
             sync_interval_secs: self.interval_secs(),
             organize_by_folder: self.organize_by_folder(),
             library: g.library.display().to_string(),
+            files_dir: g.files_dir.display().to_string(),
             receive_dir: g.receive_dir.display().to_string(),
             temp_dir: temp_dir_for(&g.receive_dir).display().to_string(),
             quick_send_ttl_secs: self.quick_send_ttl_secs(),
@@ -373,6 +385,7 @@ impl Runtime {
         let mut persist_cfg = false;
         let mut new_interval: Option<u64> = None;
         let mut new_library: Option<PathBuf> = None;
+        let mut new_files_dir: Option<PathBuf> = None;
         let mut new_receive_dir: Option<PathBuf> = None;
         let mut new_quick_ttl: Option<u64> = None;
         let mut new_ui_port: Option<u16> = None;
@@ -401,6 +414,17 @@ impl Runtime {
             let p = PathBuf::from(trimmed);
             std::fs::create_dir_all(&p)?;
             new_library = Some(p);
+            persist_cfg = true;
+        }
+
+        if let Some(ref files) = patch.files_dir {
+            let trimmed = files.trim();
+            if trimmed.is_empty() {
+                bail!("files backup folder path cannot be empty");
+            }
+            let p = PathBuf::from(trimmed);
+            std::fs::create_dir_all(&p)?;
+            new_files_dir = Some(p);
             persist_cfg = true;
         }
 
@@ -437,6 +461,7 @@ impl Runtime {
                 crate::update_config_file(
                     cfg_path,
                     new_library.as_deref(),
+                    new_files_dir.as_deref(),
                     new_receive_dir.as_deref(),
                     new_quick_ttl,
                     new_interval,
@@ -447,6 +472,9 @@ impl Runtime {
             let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = new_library {
                 g.library = p;
+            }
+            if let Some(p) = new_files_dir {
+                g.files_dir = p;
             }
             if let Some(p) = new_receive_dir {
                 g.receive_dir = p;

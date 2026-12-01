@@ -80,6 +80,7 @@ fn hex_nibble(c: u8) -> Option<u8> {
 
 struct Inner {
     seen: HashSet<SeenKey>,
+    seen_files: HashSet<SeenKey>,
     failures: HashMap<String, Failure>,
 }
 
@@ -101,12 +102,16 @@ impl State {
             .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(SeenKey::parse).collect())
             .unwrap_or_default();
         seen.shrink_to_fit();
+        let mut seen_files: HashSet<SeenKey> = fs::read_to_string(dir.join("seen_files.txt"))
+            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty()).map(SeenKey::parse).collect())
+            .unwrap_or_default();
+        seen_files.shrink_to_fit();
         let mut failures: HashMap<String, Failure> = fs::read(dir.join("failures.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         failures.shrink_to_fit();
-        Ok(Self { dir: dir.to_path_buf(), inner: Mutex::new(Inner { seen, failures }) })
+        Ok(Self { dir: dir.to_path_buf(), inner: Mutex::new(Inner { seen, seen_files, failures }) })
     }
 
     /// Where partially downloaded cloud ciphertext lives (resumable).
@@ -124,12 +129,22 @@ impl State {
         self.dir.join("lan").join(format!("drop-{sha256}.part"))
     }
 
+    /// Separate partial path for non-media Files backup transfers.
+    pub fn lan_file_part_path(&self, sha256: &str) -> PathBuf {
+        self.dir.join("lan").join(format!("file-{sha256}.part"))
+    }
+
     pub fn has_seen(&self, sha256: &str) -> bool {
         self.inner.lock().unwrap().seen.contains(&SeenKey::parse(sha256))
     }
 
+    pub fn has_seen_file(&self, sha256: &str) -> bool {
+        self.inner.lock().unwrap().seen_files.contains(&SeenKey::parse(sha256))
+    }
+
     pub fn seen_count(&self) -> usize {
-        self.inner.lock().unwrap().seen.len()
+        let g = self.inner.lock().unwrap();
+        g.seen.len() + g.seen_files.len()
     }
 
     pub fn failure_count(&self) -> usize {
@@ -154,6 +169,26 @@ impl State {
         if g.seen.remove(&SeenKey::parse(sha256)) {
             let text: String = g.seen.iter().map(SeenKey::to_hex_line).collect();
             let _ = fs::write(self.dir.join("seen.txt"), text);
+        }
+    }
+
+    /// Atomically claim a hash for the Files backup root (independent of photo-library dedup).
+    pub fn claim_file(&self, sha256: &str) -> Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.seen_files.insert(SeenKey::parse(sha256)) {
+            return Ok(false);
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(self.dir.join("seen_files.txt"))?;
+        writeln!(f, "{sha256}")?;
+        Ok(true)
+    }
+
+    /// Undo a Files backup claim when storing failed.
+    pub fn unclaim_file(&self, sha256: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if g.seen_files.remove(&SeenKey::parse(sha256)) {
+            let text: String = g.seen_files.iter().map(SeenKey::to_hex_line).collect();
+            let _ = fs::write(self.dir.join("seen_files.txt"), text);
         }
     }
 

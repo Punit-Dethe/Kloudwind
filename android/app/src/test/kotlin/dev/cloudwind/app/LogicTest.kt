@@ -157,6 +157,24 @@ class LogicTest {
         assertTrue(FolderSelection.isSupportedMedia(null, "design.png"))
         assertFalse(FolderSelection.isSupportedMedia("application/octet-stream", ".nomedia"))
         assertFalse(FolderSelection.isSupportedMedia("text/plain", "notes.txt"))
+
+        // Non-media Files Backup filtering and distinct negative ID namespace
+        assertTrue(FolderSelection.isNonMediaBackupFile("report.pdf"))
+        assertTrue(FolderSelection.isNonMediaBackupFile("voice.m4a"))
+        assertTrue(FolderSelection.isNonMediaBackupFile("notes.md"))
+        assertFalse(FolderSelection.isNonMediaBackupFile("IMG_1234.jpg"))
+        assertFalse(FolderSelection.isNonMediaBackupFile("clip.mp4"))
+        assertFalse(FolderSelection.isNonMediaBackupFile(".hidden.pdf"))
+        assertFalse(FolderSelection.isNonMediaBackupFile("file.crdownload"))
+        assertTrue(FolderSelection.isAnyBackupFile("photo_in_custom_folder.png"))
+        assertFalse(FolderSelection.isAnyBackupFile("download.part"))
+
+        val fId = FolderSelection.fileBackupId("/storage/emulated/0/Documents/report.pdf")
+        assertTrue(fId < 0L && fId != FolderSelection.safMediaId("/storage/emulated/0/Documents/report.pdf"))
+
+        assertEquals("Documents/Work/2026/Taxes", FolderSelection.nestedPcFolder("Documents", "Work/2026/Taxes"))
+        assertEquals("Documents", FolderSelection.nestedPcFolder("Documents", null))
+        assertEquals("WhatsApp/Invoices/2026", FolderSelection.nestedPcFolder("WhatsApp", "../Invoices/./2026"))
     }
 
     // ---- history day bucketing, video duration formatting, and rolling thumbnail cap ----
