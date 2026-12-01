@@ -257,7 +257,7 @@ private fun SheetIconBadge(color: Color, content: @Composable () -> Unit) {
 private fun FreeUpSheetContent(ui: UiState, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val col = CwTheme.colors
     val c = ui.counts
-    val sizeLabel = formatBytes(c.syncedBytes)
+    val sizeLabel = formatBytes(c.freeableBytes)
 
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
         Text(
@@ -269,7 +269,11 @@ private fun FreeUpSheetContent(ui: UiState, onDismiss: () -> Unit, onConfirm: ()
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "%,d item%s are already safe on your PC.".format(c.synced, if (c.synced == 1) "" else "s"),
+            text = "%,d photo%s %s already safe on your PC.".format(
+                c.freeableCount,
+                if (c.freeableCount == 1) "" else "s",
+                if (c.freeableCount == 1) "is" else "are",
+            ),
             fontSize = 15.sp,
             color = col.ink2,
             textAlign = TextAlign.Center,

@@ -52,6 +52,9 @@ data class Counts(
     val syncedBytes: Long = 0, val pendingBytes: Long = 0,
     /** Items the inbox will never accept (over the per-file limit). */
     val skipped: Int = 0,
+    /** Synced MediaStore photos/videos that Android's Trash prompt can safely free from this phone. */
+    val freeableCount: Int = synced,
+    val freeableBytes: Long = syncedBytes,
 )
 
 class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "photos.db", null, 8) {
@@ -205,27 +208,32 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
     ): Boolean {
         val db = writableDatabase
         val existing = db.rawQuery(
-            "SELECT state, size, date_modified, sub_path FROM photos WHERE media_id=?",
+            "SELECT state, size, date_modified, sub_path, file_path, doc_uri FROM photos WHERE media_id=?",
             arrayOf(mediaId.toString()),
         ).use { c ->
             if (c.moveToFirst()) {
                 val oldSub = if (c.isNull(3)) null else c.getString(3)
-                Quad(c.getString(0), c.getLong(1), c.getLong(2), oldSub)
+                val oldFile = if (c.isNull(4)) null else c.getString(4)
+                val oldDoc = if (c.isNull(5)) null else c.getString(5)
+                ExistingRow(c.getString(0), c.getLong(1), c.getLong(2), oldSub, oldFile, oldDoc)
             } else null
         }
         val cleanSub = subPath?.takeIf { it.isNotBlank() }
         if (existing == null) {
             return addIfNew(mediaId, isVideo, name, size, newObjectId, relPath, dateModified, docUri, kind, filePath, cleanSub)
         }
-        val (state, oldSize, oldMod, oldSub) = existing
+        val (state, oldSize, oldMod, oldSub, oldFile, oldDoc) = existing
         return when (EditDetector.classify(state, oldSize, oldMod, size, dateModified)) {
             ScanAction.KEEP -> {
-                // Backfill date_modified or sub_path without triggering a redundant re-upload.
+                // Backfill metadata or access source (SAF <-> All Files Access) without re-uploading.
                 if (oldMod == 0L && dateModified > 0L) {
                     db.execSQL("UPDATE photos SET date_modified=? WHERE media_id=?", arrayOf(dateModified, mediaId))
                 }
-                if (oldSub == null && cleanSub != null) {
-                    db.execSQL("UPDATE photos SET sub_path=? WHERE media_id=?", arrayOf(cleanSub, mediaId))
+                if (oldSub != cleanSub || oldFile != filePath || oldDoc != docUri) {
+                    db.execSQL(
+                        "UPDATE photos SET sub_path=?, file_path=?, doc_uri=? WHERE media_id=?",
+                        arrayOf(cleanSub, filePath, docUri, mediaId),
+                    )
                 }
                 false
             }
@@ -246,7 +254,14 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         }
     }
 
-    private data class Quad(val state: String, val size: Long, val mod: Long, val sub: String?)
+    private data class ExistingRow(
+        val state: String,
+        val size: Long,
+        val mod: Long,
+        val sub: String?,
+        val filePath: String?,
+        val docUri: String?,
+    )
 
     /** Remove pending (not yet uploaded) items belonging to a folder that the user deselected. */
     fun removePendingInFolder(normRelPath: String, kind: String = Photo.KIND_MEDIA) {
@@ -377,19 +392,31 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         } finally { db.endTransaction() }
     }
 
-    fun counts(): Counts = readableDatabase.rawQuery(
-        "SELECT state, COUNT(*), COALESCE(SUM(size),0) FROM photos GROUP BY state", null,
-    ).use { c ->
-        var r = Counts()
-        while (c.moveToNext()) {
-            when (c.getString(0)) {
-                "pending" -> r = r.copy(pending = c.getInt(1), pendingBytes = c.getLong(2))
-                "uploaded" -> r = r.copy(uploaded = c.getInt(1))
-                "synced" -> r = r.copy(synced = c.getInt(1), syncedBytes = c.getLong(2))
-                "skipped" -> r = r.copy(skipped = c.getInt(1))
+    fun counts(): Counts {
+        val db = readableDatabase
+        var r = db.rawQuery(
+            "SELECT state, COUNT(*), COALESCE(SUM(size),0) FROM photos GROUP BY state", null,
+        ).use { c ->
+            var acc = Counts()
+            while (c.moveToNext()) {
+                when (c.getString(0)) {
+                    "pending" -> acc = acc.copy(pending = c.getInt(1), pendingBytes = c.getLong(2))
+                    "uploaded" -> acc = acc.copy(uploaded = c.getInt(1))
+                    "synced" -> acc = acc.copy(synced = c.getInt(1), syncedBytes = c.getLong(2))
+                    "skipped" -> acc = acc.copy(skipped = c.getInt(1))
+                }
+            }
+            acc
+        }
+        db.rawQuery(
+            "SELECT COUNT(*), COALESCE(SUM(size),0) FROM photos WHERE state='synced' AND kind=? AND doc_uri IS NULL",
+            arrayOf(Photo.KIND_MEDIA),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                r = r.copy(freeableCount = c.getInt(0), freeableBytes = c.getLong(1))
             }
         }
-        r
+        return r
     }
 
     // ---- staged encrypted copy + multipart progress (so big uploads resume) -----------------

@@ -77,18 +77,38 @@ pub fn safe_folder(folder: &str) -> Option<String> {
 }
 
 /// A multi-level relative folder path safe on Windows/macOS/Linux (cannot traverse with `..`,
-/// cannot use drive prefixes or hidden dot-dirs, caps depth at 12 segments). Used for Files Backup
+/// cannot use drive prefixes or hidden dot-dirs, caps depth at 12 segments and total relative
+/// path length at 140 bytes so Windows `MAX_PATH` is never exceeded). Used for Files Backup
 /// so nested document/project hierarchies are preserved on the PC.
 pub fn safe_nested_folder(folder: &str) -> Option<PathBuf> {
     const MAX_DEPTH: usize = 12;
+    const MAX_TOTAL_BYTES: usize = 140;
+    const MAX_SEG_BYTES: usize = 48;
     let mut rel = PathBuf::new();
     let mut depth = 0usize;
+    let mut total_bytes = 0usize;
     for raw in folder.split(['/', '\\']) {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
             continue;
         }
-        if let Some(clean) = safe_folder(trimmed) {
+        if let Some(mut clean) = safe_folder(trimmed) {
+            if depth > 0 && clean.len() > MAX_SEG_BYTES {
+                let mut cut = MAX_SEG_BYTES;
+                while !clean.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                clean.truncate(cut);
+                clean = clean.trim_end_matches(['.', ' ']).to_string();
+                if clean.is_empty() {
+                    continue;
+                }
+            }
+            let added = clean.len() + usize::from(depth > 0);
+            if depth > 0 && total_bytes + added > MAX_TOTAL_BYTES {
+                break;
+            }
+            total_bytes += added;
             rel.push(clean);
             depth += 1;
             if depth >= MAX_DEPTH {
@@ -520,6 +540,9 @@ mod tests {
             Some(PathBuf::from("Documents").join("_CON").join("hidden").join("Sub_1"))
         );
         assert_eq!(safe_nested_folder("../.."), None);
+        let deep_long = (0..12).map(|i| format!("Folder_{i}_{}", "x".repeat(40))).collect::<Vec<_>>().join("/");
+        let capped = safe_nested_folder(&deep_long).unwrap();
+        assert!(capped.to_string_lossy().len() <= 140, "nested path must stay safely under Windows MAX_PATH");
     }
 
     #[test]

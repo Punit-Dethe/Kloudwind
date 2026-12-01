@@ -48,15 +48,16 @@ fun SyncTab(
     val stale = BackupHealth.isStale(counts.pending, ui.lastRunAt, ui.pairedAt, ui.nowSecs)
     val directActive = ui.directAvailable && ui.directEnabled && ui.pcOnNetwork
     val totalItems = counts.synced + counts.uploaded + counts.pending
+    val filesOnlyMode = ui.access == MediaAccess.NONE && ui.fileFolders.isNotEmpty()
 
     val ringSubtitle = when {
-        ui.access == MediaAccess.NONE && totalItems == 0 -> "No access"
+        ui.access == MediaAccess.NONE && !filesOnlyMode && totalItems == 0 -> "No access"
         counts.pending > 0 -> "${counts.pending} left"
         else -> "All safe"
     }
 
     val (statusTitle, isWarn) = when {
-        ui.access == MediaAccess.NONE -> "Photo Access Needed" to true
+        ui.access == MediaAccess.NONE && !filesOnlyMode -> "Photo Access Needed" to true
         ui.access == MediaAccess.PARTIAL -> {
             val label = if (totalItems > 0) "Only $totalItems Photos Visible" else "Limited Photo Access"
             label to true
@@ -84,7 +85,7 @@ fun SyncTab(
                 waitingCount = counts.pending,
                 subtitle = ringSubtitle,
                 paused = stale,
-                noAccessEmpty = ui.access == MediaAccess.NONE && totalItems == 0,
+                noAccessEmpty = ui.access == MediaAccess.NONE && !filesOnlyMode && totalItems == 0,
             )
 
             Spacer(Modifier.height(28.dp))
@@ -95,7 +96,7 @@ fun SyncTab(
             ) {
                 val iconTint = if (isWarn) col.amberSolid else col.ink2
                 when {
-                    ui.access != MediaAccess.FULL -> PhotoTileIcon(iconTint, Modifier.size(18.dp))
+                    ui.access != MediaAccess.FULL && !filesOnlyMode -> PhotoTileIcon(iconTint, Modifier.size(18.dp))
                     stale -> PauseSmallIcon(iconTint, Modifier.size(16.dp))
                     directActive -> WifiTileIcon(iconTint, Modifier.size(18.dp))
                     else -> CloudFilledIcon(iconTint, Modifier.size(18.dp))
@@ -112,7 +113,7 @@ fun SyncTab(
             Spacer(Modifier.height(24.dp))
 
             when {
-                ui.access != MediaAccess.FULL -> {
+                ui.access != MediaAccess.FULL && !filesOnlyMode -> {
                     PillPrimaryButton("Allow All Photos", onClick = onOpenPhotoAccess)
                 }
                 stale -> {
@@ -152,10 +153,10 @@ fun SyncTab(
                 Hairline()
             }
 
-            val canFree = counts.synced > 0
+            val canFree = counts.freeableCount > 0
             ActionListRow(
                 label = "Free Up Space",
-                value = if (canFree) formatBytes(counts.syncedBytes) else "Done",
+                value = if (canFree) formatBytes(counts.freeableBytes) else "Done",
                 showChevron = canFree,
                 enabled = canFree,
                 onClick = onOpenFreeUp,

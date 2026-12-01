@@ -169,8 +169,14 @@ class LogicTest {
         assertTrue(FolderSelection.isAnyBackupFile("photo_in_custom_folder.png"))
         assertFalse(FolderSelection.isAnyBackupFile("download.part"))
 
-        val fId = FolderSelection.fileBackupId("/storage/emulated/0/Documents/report.pdf")
-        assertTrue(fId < 0L && fId != FolderSelection.safMediaId("/storage/emulated/0/Documents/report.pdf"))
+        val fId = FolderSelection.fileBackupId(FolderSelection.fileBackupKey("Documents", "Work/2026", "report.pdf"))
+        assertTrue(fId < 0L && fId != FolderSelection.safMediaId("Documents/Work/2026/report.pdf"))
+        assertEquals(
+            fId,
+            FolderSelection.fileBackupId(FolderSelection.fileBackupKey("Documents/", "/Work/2026/", "report.pdf")),
+        )
+        assertEquals("Documents/report.pdf", FolderSelection.fileBackupKey("Documents", null, "report.pdf"))
+        assertEquals("Documents/Work/2026/report.pdf", FolderSelection.fileBackupKey("Documents", "Work/2026", "report.pdf"))
 
         assertEquals("Documents/Work/2026/Taxes", FolderSelection.nestedPcFolder("Documents", "Work/2026/Taxes"))
         assertEquals("Documents", FolderSelection.nestedPcFolder("Documents", null))

@@ -113,7 +113,8 @@ class SyncRunner(private val context: Context) {
                 deletedIds += p.mediaId
                 continue
             }
-            val rem = if (p.isFileBackup) 0L else SettleWindow.remainingSecs(p.dateModified, nowSecs, delaySecs, ignoreDelay)
+            val itemDelay = if (p.isFileBackup) minOf(delaySecs, 15L) else delaySecs
+            val rem = SettleWindow.remainingSecs(p.dateModified, nowSecs, itemDelay, ignoreDelay)
             if (rem > 0L) {
                 settlingIds += p.mediaId
                 pass.settling++
@@ -188,6 +189,11 @@ class SyncRunner(private val context: Context) {
                     else -> db.setError(p.mediaId, e.message ?: "upload failed")
                 }
             } catch (e: SecurityException) {
+                if (p.isFileBackup || p.docUri != null) {
+                    db.setError(p.mediaId, "folder access revoked")
+                    notice = "Access to “${FolderSelection.displayName(p.relPath)}” was revoked. Re-add it in Folders."
+                    continue
+                }
                 return fail(Outcome.AuthFailed("Photo access was revoked. Grant it again in Settings."))
             } catch (e: Crypto.SourceChangedException) {
                 db.setError(p.mediaId, "still being written")
@@ -245,6 +251,13 @@ class SyncRunner(private val context: Context) {
             val (sha, n) = openOriginal(p).use { Crypto.hash(it) }
             db.setHash(p.mediaId, sha, n)
             sha to n
+        } catch (e: SecurityException) {
+            if (p.isFileBackup || p.docUri != null) {
+                db.setError(p.mediaId, "folder access revoked")
+                null
+            } else {
+                throw e
+            }
         } catch (e: IOException) {
             if (!itemExists(context.contentResolver, p)) {
                 dropStage(p)
@@ -331,7 +344,17 @@ class SyncRunner(private val context: Context) {
                     continue
                 }
                 onProgress(done++, candidates.size, p.name)
-                if (sendDirect(lan, p, sha, n, w.offset, shouldStop)) {
+                val sent = try {
+                    sendDirect(lan, p, sha, n, w.offset, shouldStop)
+                } catch (e: SecurityException) {
+                    if (p.isFileBackup || p.docUri != null) {
+                        db.setError(p.mediaId, "folder access revoked")
+                        false
+                    } else {
+                        throw e
+                    }
+                }
+                if (sent) {
                     val now = System.currentTimeMillis() / 1000
                     db.setSize(p.mediaId, n) // exactly what the PC verified, for the safe-to-delete check
                     db.markSyncedDirect(p.mediaId, now)

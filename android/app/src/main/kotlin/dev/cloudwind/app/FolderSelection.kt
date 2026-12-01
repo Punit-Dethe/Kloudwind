@@ -69,6 +69,16 @@ object FolderSelection {
     /** Stable negative ID for non-media Files Backup items (distinct namespace from SAF media). */
     fun fileBackupId(key: String): Long = stableNegativeId("file:$key")
 
+    /**
+     * Canonical relative key for a Files Backup item so the same file gets the same `mediaId`
+     * whether scanned via All Files Access or SAF (avoiding duplicate DB rows on permission change).
+     */
+    fun fileBackupKey(normFolder: String, subPath: String?, name: String): String {
+        val base = norm(normFolder)
+        val sub = subPath?.let { norm(it) }.orEmpty()
+        return if (sub.isEmpty()) "$base/$name" else "$base/$sub/$name"
+    }
+
     private fun stableNegativeId(input: String): Long {
         // FNV-1a 64-bit hash, forced strictly negative (< 0).
         var h = -3750763034362895579L // 0xcbf29ce484222325

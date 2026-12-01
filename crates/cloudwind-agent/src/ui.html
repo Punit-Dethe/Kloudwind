@@ -1795,7 +1795,7 @@
       list.innerHTML = items.map(ev => {
         const icon = ACT_ICONS[ev.kind] || ACT_ICONS.info;
         const msg = String(ev.message || "");
-        const slash = msg.indexOf("/");
+        const slash = msg.lastIndexOf("/");
         const labelHtml = (ev.kind === "direct" || ev.kind === "cloud" || ev.kind === "quick" || ev.kind === "saved") && slash > 0
           ? `<span class="act-name"><span class="act-folder">${esc(msg.slice(0, slash))} /</span><span class="act-file">${esc(msg.slice(slash + 1))}</span></span>`
           : `<span class="row-label">${esc(msg)}</span>`;

@@ -9,17 +9,32 @@ import android.provider.DocumentsContract
 import android.provider.Settings as AndroidSettings
 import dev.cloudwind.core.WorkerClient
 import java.io.File
+import java.nio.file.Files
 
 object FileAccess {
     fun hasAllFilesAccess(): Boolean = Environment.isExternalStorageManager()
 
-    fun settingsIntent(context: Context): Intent = try {
-        Intent(
-            AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-            Uri.parse("package:${context.packageName}"),
+    /** Opens All Files Access settings safely across OEM Android ROMs without crashing on ActivityNotFoundException. */
+    fun openSettings(context: Context) {
+        val candidates = listOf(
+            Intent(
+                AndroidSettings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:${context.packageName}"),
+            ),
+            Intent(AndroidSettings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+            Intent(
+                AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:${context.packageName}"),
+            ),
         )
-    } catch (_: Exception) {
-        Intent(AndroidSettings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        for (intent in candidates) {
+            try {
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+                // Try next fallback screen.
+            }
+        }
     }
 }
 
@@ -47,6 +62,19 @@ object FileScanner {
         "documents", "download", "music", "recordings", "audiobooks", "podcasts",
     )
 
+    private fun isPrimaryVolumeTree(treeUriStr: String): Boolean = try {
+        val docId = DocumentsContract.getTreeDocumentId(Uri.parse(treeUriStr))
+        docId != null && docId.startsWith("primary:", ignoreCase = true)
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun isSymlink(f: File): Boolean = try {
+        Files.isSymbolicLink(f.toPath())
+    } catch (_: Exception) {
+        false
+    }
+
     fun exists(resolver: ContentResolver, p: Photo): Boolean = when {
         p.filePath != null -> File(p.filePath).isFile
         p.docUri != null -> MediaScanner.exists(resolver, p)
@@ -59,6 +87,7 @@ object FileScanner {
      */
     fun discoverFileFolders(context: Context, settings: Settings): List<DeviceFolder> {
         val found = LinkedHashMap<String, DeviceFolder>()
+        val safMap = settings.safFileFolders()
 
         if (FileAccess.hasAllFilesAccess()) {
             val root = Environment.getExternalStorageDirectory()
@@ -66,11 +95,15 @@ object FileScanner {
                 // 1. Top-level user directories (Documents, Download, Music, Recordings, custom folders).
                 val children = root.listFiles().orEmpty()
                 for (dir in children) {
-                    if (!dir.isDirectory || dir.name.startsWith(".")) continue
+                    if (!dir.isDirectory || dir.name.startsWith(".") || isSymlink(dir)) continue
                     val lower = dir.name.lowercase()
                     if (lower in MEDIA_ONLY_TOP_DIRS) continue
                     val normPath = FolderSelection.norm(dir.name)
-                    val (cnt, bytes) = countDirectFiles(dir, nonMediaOnly = true)
+                    val safTree = safMap[normPath]
+                    // If user picked a non-primary (SD card) SAF tree with this name, let step 3 count the SAF tree.
+                    if (safTree != null && !isPrimaryVolumeTree(safTree)) continue
+                    val nonMediaOnly = safTree == null
+                    val (cnt, bytes) = countDirectFiles(dir, nonMediaOnly = nonMediaOnly)
                     if (cnt > 0 || lower in ALWAYS_SHOW_TOP_DIRS || normPath in settings.selectedFileFolders) {
                         found[normPath] = DeviceFolder(
                             relPath = normPath,
@@ -85,9 +118,10 @@ object FileScanner {
                 // 2. Well-known messenger document/audio folders under Android/media.
                 for (rel in KNOWN_APP_FILE_DIRS) {
                     val dir = File(root, rel)
-                    if (!dir.isDirectory) continue
+                    if (!dir.isDirectory || isSymlink(dir)) continue
                     val normPath = FolderSelection.norm(rel)
-                    val (cnt, bytes) = countDirectFiles(dir, nonMediaOnly = true)
+                    val nonMediaOnly = normPath !in safMap
+                    val (cnt, bytes) = countDirectFiles(dir, nonMediaOnly = nonMediaOnly)
                     if (cnt > 0 || normPath in settings.selectedFileFolders) {
                         found[normPath] = DeviceFolder(
                             relPath = normPath,
@@ -103,7 +137,7 @@ object FileScanner {
 
         // 3. Manually picked SAF folders added inside the Files tab.
         val resolver = context.contentResolver
-        for ((normPath, treeUriStr) in settings.safFileFolders()) {
+        for ((normPath, treeUriStr) in safMap) {
             if (normPath in found) continue
             val (cnt, bytes) = countSafFiles(resolver, treeUriStr)
             found[normPath] = DeviceFolder(
@@ -138,8 +172,9 @@ object FileScanner {
 
         for (normPath in selected) {
             val safTree = safMap[normPath]
-            val directDir = root?.let { File(it, normPath) }
-            if (hasAll && directDir != null && directDir.isDirectory) {
+            val canUseDirect = hasAll && (safTree == null || isPrimaryVolumeTree(safTree))
+            val directDir = if (canUseDirect) root?.let { File(it, normPath) } else null
+            if (directDir != null && directDir.isDirectory && !isSymlink(directDir)) {
                 val customSaf = safTree != null
                 changed += scanDirectFolder(db, normPath, directDir, nonMediaOnly = !customSaf)
             } else if (safTree != null) {
@@ -156,7 +191,7 @@ object FileScanner {
             if (depth > MAX_WALK_DEPTH || count >= MAX_DISCOVER_COUNT) return
             val entries = cur.listFiles() ?: return
             for (f in entries) {
-                if (f.name.startsWith(".")) continue
+                if (f.name.startsWith(".") || isSymlink(f)) continue
                 if (f.isDirectory) {
                     walk(f, depth + 1)
                 } else if (f.isFile) {
@@ -181,7 +216,7 @@ object FileScanner {
             if (depth > MAX_WALK_DEPTH) return
             val entries = cur.listFiles() ?: return
             for (f in entries) {
-                if (f.name.startsWith(".")) continue
+                if (f.name.startsWith(".") || isSymlink(f)) continue
                 if (f.isDirectory) {
                     val nextSub = if (subPath.isEmpty()) f.name else "$subPath/${f.name}"
                     walk(f, nextSub, depth + 1)
@@ -196,7 +231,7 @@ object FileScanner {
 
         db.inTransaction {
             for ((f, subPath) in files) {
-                val id = FolderSelection.fileBackupId(f.absolutePath)
+                val id = FolderSelection.fileBackupId(FolderSelection.fileBackupKey(normPath, subPath, f.name))
                 val size = f.length()
                 val modSecs = (f.lastModified() / 1000L).coerceAtLeast(0L)
                 if (
@@ -317,7 +352,7 @@ object FileScanner {
                 for (d in docs) {
                     if (
                         db.upsertScanned(
-                            mediaId = FolderSelection.fileBackupId(d.uri),
+                            mediaId = FolderSelection.fileBackupId(FolderSelection.fileBackupKey(normPath, d.subPath, d.name)),
                             isVideo = false,
                             name = d.name,
                             size = d.size,

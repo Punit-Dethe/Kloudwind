@@ -91,6 +91,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val thumbBackfillBusy = AtomicBoolean(false)
     @Volatile private var cachedPairing: Pairing? = null
     @Volatile private var pairingChecked: Boolean = false
+    @Volatile private var cachedMediaFolders: List<DeviceFolder> = emptyList()
+    @Volatile private var cachedFileFolders: List<DeviceFolder> = emptyList()
+    @Volatile private var lastDiscoveryAtMs: Long = 0L
+    @Volatile private var lastDiscoveryAllFiles: Boolean? = null
+    @Volatile private var lastDiscoveryAccess: MediaAccess? = null
+
+    private fun invalidateFolderDiscovery() {
+        lastDiscoveryAtMs = 0L
+    }
 
     private val _state = MutableStateFlow(UiState())
     val state: StateFlow<UiState> = _state
@@ -159,7 +168,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
 
-            val discovered = MediaScanner.discoverDeviceFolders(app, settings)
+            val nowMs = System.currentTimeMillis()
+            val needDiscovery = lastDiscoveryAtMs == 0L ||
+                (nowMs - lastDiscoveryAtMs) >= 30_000L ||
+                lastDiscoveryAllFiles != allFilesAccess ||
+                lastDiscoveryAccess != access
+            val discovered = if (needDiscovery) MediaScanner.discoverDeviceFolders(app, settings) else cachedMediaFolders
             val discoveredByPath = discovered.associateBy { it.relPath }
 
             // Union of discovered device folders, explicitly selected folders, and folders with tracked DB rows.
@@ -193,7 +207,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 .sortedWith(compareByDescending<FolderRow> { it.count }.thenBy { it.displayName.lowercase() })
 
             // Non-media Files Backup folders (auto-discovered via All Files Access + custom SAF folders).
-            val discoveredFiles = FileScanner.discoverFileFolders(app, settings)
+            val discoveredFiles = if (needDiscovery) FileScanner.discoverFileFolders(app, settings) else cachedFileFolders
+            if (needDiscovery) {
+                cachedMediaFolders = discovered
+                cachedFileFolders = discoveredFiles
+                lastDiscoveryAtMs = nowMs
+                lastDiscoveryAllFiles = allFilesAccess
+                lastDiscoveryAccess = access
+            }
             val discoveredFilesByPath = discoveredFiles.associateBy { it.relPath }
             val allFilePaths = linkedSetOf<String>()
             discoveredFiles.forEach { allFilePaths += it.relPath }
@@ -316,6 +337,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             Scheduler.schedule(getApplication())
             Scheduler.backUpNow(getApplication())
+            invalidateFolderDiscovery()
             _state.update { it.copy(busy = false) }
             refresh()
         }
@@ -328,6 +350,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             store.clear(); settings.clear(); db.clear()
             cachedPairing = null
             pairingChecked = true
+            invalidateFolderDiscovery()
+            cachedMediaFolders = emptyList()
+            cachedFileFolders = emptyList()
             File(app.filesDir, "staging").deleteRecursively()
             ThumbCache.clearAll(app)
             _state.value = UiState(loaded = true)
@@ -342,7 +367,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun setNewPhotoDelaySecs(v: Int) { settings.newPhotoDelaySecs = v; refresh() }
     fun setFolderHomeOnly(path: String, homeOnly: Boolean) { settings.setFolderHomeOnly(path, homeOnly); refresh() }
     fun setFolderPcDest(path: String, destFolder: String?) { settings.setPcFolder(path, destFolder); refresh() }
-    fun setAllFolders(v: Boolean) { settings.allFolders = v; Scheduler.backUpNow(getApplication()); refresh() }
+    fun setAllFolders(v: Boolean) { settings.allFolders = v; invalidateFolderDiscovery(); Scheduler.backUpNow(getApplication()); refresh() }
 
     /** Seed explicit selection from currently active folders on first edit so nothing already active is dropped. */
     private fun currentSelectedSet(): MutableSet<String> {
@@ -366,6 +391,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val next = currentSelectedSet()
             next += norm
             settings.selectedFolders = next
+            invalidateFolderDiscovery()
             Scheduler.backUpNow(getApplication())
             refresh()
         }
@@ -380,6 +406,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             settings.selectedFolders = next
             settings.removeSafFolder(norm)
             db.removePendingInFolder(norm)
+            invalidateFolderDiscovery()
             refresh()
         }
     }
@@ -402,6 +429,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val next = currentSelectedSet()
             next += norm
             settings.selectedFolders = next
+            invalidateFolderDiscovery()
             Scheduler.backUpNow(app)
             refresh()
         }
@@ -411,8 +439,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val norm = FolderSelection.norm(relPath)
         if (norm.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
             settings.selectedFileFolders = settings.selectedFileFolders + norm
-            Scheduler.backUpNow(getApplication())
+            invalidateFolderDiscovery()
+            Scheduler.armTrigger(app, replace = true)
+            Scheduler.backUpNow(app)
             refresh()
         }
     }
@@ -421,9 +452,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val norm = FolderSelection.norm(relPath)
         if (norm.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
             settings.selectedFileFolders = settings.selectedFileFolders - norm
             settings.removeSafFileFolder(norm)
             db.removePendingInFolder(norm, kind = Photo.KIND_FILES)
+            invalidateFolderDiscovery()
+            Scheduler.armTrigger(app, replace = true)
             refresh()
         }
     }
@@ -442,15 +476,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             settings.addSafFileFolder(norm, treeUri.toString())
             settings.selectedFileFolders = settings.selectedFileFolders + norm
+            invalidateFolderDiscovery()
+            Scheduler.armTrigger(app, replace = true)
             Scheduler.backUpNow(app)
             refresh()
         }
     }
 
-    fun backUpNow() { Scheduler.backUpNow(getApplication()); message("Backing up…") }
+    fun backUpNow() { invalidateFolderDiscovery(); Scheduler.backUpNow(getApplication()); message("Backing up…") }
 
     fun backUpOlder() {
         settings.since = 0
+        invalidateFolderDiscovery()
         Scheduler.backUpNow(getApplication())
         message("Older photos will be added to the backup.")
     }
@@ -547,6 +584,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (confirmed && batch != null) {
             db.remove(batch)
             db.markHistoryLocalRemoved(batch)
+            invalidateFolderDiscovery()
             refresh()
             return nextDelete()
         }

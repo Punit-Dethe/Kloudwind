@@ -32,12 +32,15 @@ object Scheduler {
      * and direct (LAN) transfers work even on a network with no internet. The only constraint left is the
      * new-photo trigger, debounced briefly so camera HDR/IS_PENDING writes finish before we scan.
      */
-    private fun constraints(@Suppress("UNUSED_PARAMETER") settings: Settings, trigger: Boolean = false, @Suppress("UNUSED_PARAMETER") ignoreRules: Boolean = false) =
+    private fun constraints(settings: Settings, trigger: Boolean = false, @Suppress("UNUSED_PARAMETER") ignoreRules: Boolean = false) =
         Constraints.Builder().apply {
             setRequiredNetworkType(NetworkType.NOT_REQUIRED)
             if (trigger) {
                 addContentUriTrigger(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true)
                 addContentUriTrigger(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true)
+                if (settings.selectedFileFolders.isNotEmpty()) {
+                    addContentUriTrigger(MediaStore.Files.getContentUri("external"), true)
+                }
                 setTriggerContentUpdateDelay(3, TimeUnit.SECONDS)
                 setTriggerContentMaxDelay(15, TimeUnit.SECONDS)
             }
@@ -62,10 +65,15 @@ object Scheduler {
      * successor (it is running, so the new one waits behind it). Everyone else uses KEEP: appending from
      * outside would grow a chain of waiting trigger jobs by one every time.
      */
-    fun armTrigger(context: Context, fromTriggerJob: Boolean = false) {
+    fun armTrigger(context: Context, fromTriggerJob: Boolean = false, replace: Boolean = false) {
         val s = Settings(context)
+        val policy = when {
+            replace -> ExistingWorkPolicy.REPLACE
+            fromTriggerJob -> ExistingWorkPolicy.APPEND_OR_REPLACE
+            else -> ExistingWorkPolicy.KEEP
+        }
         WorkManager.getInstance(context).enqueueUniqueWork(
-            ON_CHANGE, if (fromTriggerJob) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
+            ON_CHANGE, policy,
             OneTimeWorkRequestBuilder<SyncWorker>()
                 .setConstraints(constraints(s, trigger = true))
                 .addTag(TAG_TRIGGER)
