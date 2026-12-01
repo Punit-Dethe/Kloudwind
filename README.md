@@ -90,7 +90,7 @@ Tip: in the Cloudflare dashboard, set up a usage notification for R2 so nothing 
 
 ### 2. Set up the PC
 
-Download `cloudwind-v0.1.0-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) and extract `cloudwind.exe` and `cloudwind-app.exe` (or [build from source](#build-from-source)), then in PowerShell:
+Download `cloudwind-v0.1.1-windows-x86_64.zip` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) and extract `cloudwind.exe` and `cloudwind-app.exe` (or [build from source](#build-from-source)), then in PowerShell:
 
 ```powershell
 $env:CLOUDWIND_AGENT_TOKEN = "<PC token>"
@@ -109,7 +109,7 @@ Settings live in `%USERPROFILE%\.config\cloudwind\config.json` (`~/.config/cloud
 
 ### 3. Set up the phone
 
-1. **Install the app** — download `cloudwind-v0.1.0-android.apk` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) (or build from source) and open it.
+1. **Install the app** — download `cloudwind-v0.1.1-android.apk` from [GitHub Releases](https://github.com/Punit-Dethe/cloudwind/releases/latest) (or build from source) and open it.
 2. **Tap Scan QR code** and scan the code from your PC.
 3. **Allow photos and videos.** Choose **Allow all**. With "Select photos", Cloudwind can only back up the ones you
    picked, and the app will say so.
