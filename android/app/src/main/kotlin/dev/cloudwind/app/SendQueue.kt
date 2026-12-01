@@ -1,0 +1,548 @@
+package dev.cloudwind.app
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import dev.cloudwind.core.Crypto
+import dev.cloudwind.core.HttpError
+import dev.cloudwind.core.LanClient
+import dev.cloudwind.core.LanHint
+import dev.cloudwind.core.LanSend
+import dev.cloudwind.core.LanUnavailable
+import dev.cloudwind.core.Meta
+import dev.cloudwind.core.UploadInterrupted
+import dev.cloudwind.core.WorkerClient
+import java.io.File
+import java.io.IOException
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+enum class SendDelivery(val wire: String, val label: String) {
+    SAVE(Meta.DELIVERY_SAVE, "Save to PC"),
+    QUICK(Meta.DELIVERY_QUICK, "Quick Send");
+
+    companion object {
+        fun fromComponentName(className: String?): SendDelivery =
+            if (className?.endsWith("QuickSendAlias") == true) QUICK else SAVE
+
+        fun fromWire(value: String?): SendDelivery =
+            if (value == Meta.DELIVERY_QUICK) QUICK else SAVE
+    }
+}
+
+data class SendJob(
+    val id: String,
+    val name: String,
+    val fileNameOnDisk: String,
+    val size: Long,
+    val delivery: SendDelivery,
+    val objectId: String,
+    val createdAt: Long,
+)
+
+/** Pure filename resolution and manifest encoding helpers (JVM-testable). */
+object SendNaming {
+    fun sanitize(raw: String?): String {
+        val cleaned = raw
+            .orEmpty()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[\\p{Cntrl}<>:\"|?*]"), "_")
+            .trim()
+            .trimEnd('.', ' ')
+        return cleaned.ifEmpty { "Shared file" }
+    }
+
+    fun resolveName(displayName: String?, uriLastSegment: String?, mimeType: String?): String {
+        val candidate = displayName?.takeIf { it.isNotBlank() }
+            ?: uriLastSegment?.takeIf { it.isNotBlank() && !it.all(Char::isDigit) }
+        val base = sanitize(candidate)
+        if (base != "Shared file" && base.contains('.')) return base
+
+        val ext = extensionForMime(mimeType)
+        val stem = if (candidate.isNullOrBlank()) {
+            when {
+                mimeType?.startsWith("image/") == true -> "Shared photo"
+                mimeType?.startsWith("video/") == true -> "Shared video"
+                mimeType?.startsWith("audio/") == true -> "Shared audio"
+                mimeType == "application/pdf" -> "Shared document"
+                mimeType?.startsWith("text/") == true -> "Shared note"
+                else -> "Shared file"
+            }
+        } else {
+            base
+        }
+        return if (!ext.isNullOrBlank() && !stem.endsWith(".$ext", ignoreCase = true)) {
+            "$stem.$ext"
+        } else {
+            stem
+        }
+    }
+
+    fun textFileName(text: String): String {
+        val trimmed = text.trim()
+        return if (trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            "Shared link.txt"
+        } else {
+            "Shared note.txt"
+        }
+    }
+
+    /** Caps long filenames cleanly in the middle so extensions stay visible on a single line. */
+    fun shortDisplayName(name: String, maxChars: Int = 26): String {
+        val s = name.trim()
+        if (s.length <= maxChars) return s
+        val dot = s.lastIndexOf('.')
+        val ext = if (dot in 1 until s.length && s.length - dot <= 8) s.substring(dot) else ""
+        val keepTail = (ext.length + 3).coerceAtMost(maxChars - 6)
+        val keepHead = (maxChars - keepTail - 1).coerceAtLeast(4)
+        return s.take(keepHead) + "…" + s.takeLast(keepTail)
+    }
+
+    private fun extensionForMime(mimeType: String?): String? {
+        if (mimeType.isNullOrBlank() || mimeType == "*/*") return null
+        return when (mimeType.lowercase()) {
+            "image/jpeg", "image/jpg" -> "jpg"
+            "image/png" -> "png"
+            "image/webp" -> "webp"
+            "image/gif" -> "gif"
+            "image/heic" -> "heic"
+            "video/mp4" -> "mp4"
+            "application/pdf" -> "pdf"
+            "text/plain" -> "txt"
+            "application/zip" -> "zip"
+            else -> try {
+                MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    fun encodeManifest(jobs: List<SendJob>): String = jobs.joinToString("\n") { j ->
+        listOf(
+            j.id,
+            URLEncoder.encode(j.name, "UTF-8"),
+            j.fileNameOnDisk,
+            j.size.toString(),
+            j.delivery.wire,
+            j.objectId,
+            j.createdAt.toString(),
+        ).joinToString("\t")
+    }
+
+    fun decodeManifest(raw: String): List<SendJob> = raw.lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .mapNotNull { line ->
+            val p = line.split('\t')
+            if (p.size < 7) return@mapNotNull null
+            try {
+                SendJob(
+                    id = p[0],
+                    name = URLDecoder.decode(p[1], "UTF-8"),
+                    fileNameOnDisk = p[2],
+                    size = p[3].toLong(),
+                    delivery = SendDelivery.fromWire(p[4]),
+                    objectId = p[5],
+                    createdAt = p[6].toLong(),
+                )
+            } catch (_: Exception) {
+                null
+            }
+        }.toList()
+}
+
+/**
+ * Persistent staging queue for files shared into Cloudwind.
+ * Files are copied out of temporary `content://` URIs immediately while Share permissions are alive,
+ * so transfers finish reliably even if the user leaves the sheet or the PC is offline.
+ */
+class SendQueue(private val dir: File) {
+    constructor(context: Context) : this(File(context.filesDir, "send_queue"))
+
+    private val manifest = File(dir, "jobs.tsv")
+
+    init {
+        dir.mkdirs()
+    }
+
+    fun fileFor(job: SendJob): File = File(dir, job.fileNameOnDisk)
+    fun encFileFor(job: SendJob): File = File(dir, "${job.id}.enc")
+
+    fun list(): List<SendJob> = synchronized(LOCK) {
+        if (!manifest.exists()) return emptyList()
+        SendNaming.decodeManifest(manifest.readText()).filter { fileFor(it).exists() }
+    }
+
+    fun enqueueStagedFile(name: String, stagedFile: File, delivery: SendDelivery): SendJob = synchronized(LOCK) {
+        val id = UUID.randomUUID().toString().replace("-", "").take(16)
+        val destName = "$id.bin"
+        val dest = File(dir, destName)
+        if (!stagedFile.renameTo(dest)) {
+            stagedFile.copyTo(dest, overwrite = true)
+            stagedFile.delete()
+        }
+        val job = SendJob(
+            id = id,
+            name = SendNaming.sanitize(name),
+            fileNameOnDisk = destName,
+            size = dest.length(),
+            delivery = delivery,
+            objectId = WorkerClient.newObjectId(),
+            createdAt = System.currentTimeMillis() / 1000,
+        )
+        val all = list().toMutableList().apply { add(job) }
+        saveLocked(all)
+        job
+    }
+
+    fun stageUri(context: Context, uri: Uri, mimeHint: String?, delivery: SendDelivery): SendJob {
+        val resolver = context.contentResolver
+        var displayName: String? = null
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) displayName = c.getString(idx)
+                }
+            }
+        } catch (_: Exception) {
+            // Fall back to URI segment / MIME type.
+        }
+        val resolvedMime = resolver.getType(uri) ?: mimeHint
+        val name = SendNaming.resolveName(displayName, uri.lastPathSegment, resolvedMime)
+
+        val tmp = File(dir, "stage-${UUID.randomUUID()}.tmp")
+        try {
+            val input = resolver.openInputStream(uri) ?: throw IOException("Could not open shared file")
+            input.use { src ->
+                tmp.outputStream().buffered().use { out ->
+                    src.copyTo(out, bufferSize = 64 * 1024)
+                }
+            }
+            return enqueueStagedFile(name, tmp, delivery)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    fun stageText(text: String, delivery: SendDelivery): SendJob {
+        val name = SendNaming.textFileName(text)
+        val tmp = File(dir, "stage-${UUID.randomUUID()}.tmp")
+        try {
+            tmp.writeText(text, Charsets.UTF_8)
+            return enqueueStagedFile(name, tmp, delivery)
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    fun remove(jobId: String) = synchronized(LOCK) {
+        val all = list()
+        val target = all.firstOrNull { it.id == jobId }
+        if (target != null) {
+            fileFor(target).delete()
+            encFileFor(target).delete()
+        }
+        saveLocked(all.filterNot { it.id == jobId })
+    }
+
+    private fun saveLocked(jobs: List<SendJob>) {
+        val tmp = File(dir, "jobs.tsv.tmp")
+        tmp.writeText(SendNaming.encodeManifest(jobs))
+        if (!tmp.renameTo(manifest)) {
+            manifest.writeText(SendNaming.encodeManifest(jobs))
+            tmp.delete()
+        }
+    }
+
+    companion object {
+        private val LOCK = Any()
+
+        fun extractUris(intent: Intent): List<Uri> {
+            val out = LinkedHashSet<Uri>()
+            when (intent.action) {
+                Intent.ACTION_SEND -> {
+                    val u = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (u != null) out += u
+                }
+                Intent.ACTION_SEND_MULTIPLE -> {
+                    val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                    }
+                    list?.filterNotNull()?.let { out.addAll(it) }
+                }
+            }
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i).uri?.let { out += it }
+                }
+            }
+            return out.toList()
+        }
+    }
+}
+
+/** Sends queued Share-to-PC jobs over Direct LAN first, falling back seamlessly to the Cloud inbox. */
+class SendRunner(private val context: Context) {
+    private val queue = SendQueue(context)
+    private val store = SecureStore(context)
+    private val settings = Settings(context)
+
+    sealed interface Result {
+        data object NotPaired : Result
+        data class Sent(val directCount: Int, val cloudCount: Int, val remaining: Int) : Result
+        data class QueuedOffline(val remaining: Int, val reason: String) : Result
+        data class Failed(val message: String) : Result
+    }
+
+    fun sendJobs(
+        onlyIds: Set<String>? = null,
+        onProgress: (index: Int, total: Int, name: String, via: String) -> Unit = { _, _, _, _ -> },
+        shouldStop: () -> Boolean = { false },
+    ): Result {
+        val pairing = store.loadPairing() ?: return Result.NotPaired
+        val jobs = queue.list().let { all -> if (onlyIds == null) all else all.filter { it.id in onlyIds } }
+        if (jobs.isEmpty()) return Result.Sent(0, 0, 0)
+
+        val client = WorkerClient(pairing.url, pairing.token)
+        val internet = Device.conditions(context, false).internet
+        var lan: LanClient? = if (settings.directEnabled && Device.onLocalNetwork(context)) {
+            findPc(pairing, client, internet)
+        } else {
+            null
+        }
+        settings.pcOnNetwork = lan != null
+
+        var directCount = 0
+        var cloudCount = 0
+        var lastRetryMsg: String? = null
+
+        for ((idx, job) in jobs.withIndex()) {
+            if (shouldStop()) break
+            val file = queue.fileFor(job)
+            if (!file.exists()) {
+                queue.remove(job.id)
+                continue
+            }
+
+            val (sha, size) = try {
+                file.inputStream().buffered().use { Crypto.hash(it) }
+            } catch (e: IOException) {
+                lastRetryMsg = e.message ?: "Could not read file"
+                continue
+            }
+
+            // 1. Try Direct Wi-Fi to PC first (instant, any size).
+            var delivered = false
+            if (lan != null) {
+                onProgress(idx, jobs.size, job.name, "Direct Wi-Fi")
+                try {
+                    delivered = sendDirect(lan, file, job, sha, size, shouldStop)
+                    if (delivered) {
+                        queue.remove(job.id)
+                        directCount++
+                    }
+                } catch (_: UploadInterrupted) {
+                    break
+                } catch (_: IOException) {
+                    lan = null
+                    settings.pcOnNetwork = false
+                }
+            }
+            if (delivered) continue
+
+            // 2. Fallback to encrypted Cloud inbox (PC picks it up whenever it turns on).
+            if (!Device.conditions(context, false).internet) {
+                lastRetryMsg = "No internet or home Wi-Fi right now"
+                continue
+            }
+            onProgress(idx, jobs.size, job.name, "Cloud inbox")
+            val enc = queue.encFileFor(job)
+            try {
+                enc.outputStream().buffered().use { out ->
+                    Crypto.encrypt(
+                        key = pairing.key,
+                        name = job.name,
+                        modified = job.createdAt,
+                        open = { file.inputStream().buffered() },
+                        out = out,
+                        delivery = job.delivery.wire,
+                    )
+                }
+                client.upload(job.objectId, enc, shouldStop = shouldStop)
+                enc.delete()
+                queue.remove(job.id)
+                cloudCount++
+            } catch (_: UploadInterrupted) {
+                enc.delete()
+                break
+            } catch (e: HttpError) {
+                enc.delete()
+                if (e.code == 401 || e.code == 403) {
+                    return Result.Failed("Cloudwind rejected this phone's pairing token. Pair again.")
+                }
+                if (e.isTooLarge) {
+                    queue.remove(job.id)
+                    return Result.Failed("“${job.name}” is too large for the cloud inbox. Send it on your home Wi-Fi.")
+                }
+                lastRetryMsg = if (e.isInboxFull) "Cloud inbox is full; waiting for your PC" else (e.message ?: "Upload failed")
+            } catch (e: IOException) {
+                enc.delete()
+                lastRetryMsg = e.message ?: "Network error"
+            }
+        }
+
+        val left = queue.list().let { all -> if (onlyIds == null) all.size else all.count { it.id in onlyIds } }
+        return if (directCount + cloudCount > 0) {
+            Result.Sent(directCount, cloudCount, left)
+        } else if (left > 0) {
+            Result.QueuedOffline(left, lastRetryMsg ?: "Waiting for a connection")
+        } else {
+            Result.Sent(0, 0, 0)
+        }
+    }
+
+    private fun findPc(pairing: dev.cloudwind.core.Pairing, client: WorkerClient, internet: Boolean): LanClient? {
+        val fp = pairing.lanFingerprint ?: return null
+        val token = dev.cloudwind.core.lanAuthToken(pairing.key)
+        val candidates = mutableListOf<String>()
+        settings.lastLanHost?.let { candidates += it }
+        var hintPort: Int? = null
+        if (internet) {
+            try {
+                client.lanHint()?.let { LanHint.decode(it, pairing.key) }?.let { h ->
+                    candidates += h.addrs
+                    hintPort = h.port.takeIf { it > 0 }
+                }
+            } catch (_: IOException) {}
+        }
+        val port = hintPort ?: pairing.lanPort ?: return null
+        for (host in candidates.distinct()) {
+            val c = LanClient(host, port, fp, token)
+            if (c.hello()) {
+                settings.lastLanHost = host
+                return c
+            }
+        }
+        return null
+    }
+
+    private fun sendDirect(
+        lan: LanClient,
+        file: File,
+        job: SendJob,
+        sha: String,
+        size: Long,
+        shouldStop: () -> Boolean,
+    ): Boolean {
+        var offset = 0L
+        repeat(3) {
+            when (
+                val r = lan.send(
+                    sha256 = sha,
+                    size = size,
+                    offset = offset,
+                    name = job.name,
+                    modified = job.createdAt,
+                    objectId = null,
+                    open = { file.inputStream().buffered() },
+                    shouldStop = shouldStop,
+                    delivery = job.delivery.wire,
+                )
+            ) {
+                is LanSend.Stored -> return true
+                is LanSend.Conflict -> offset = r.have
+                is LanSend.Progress -> offset = r.have
+                LanSend.BadHash -> offset = 0L
+                LanSend.Busy -> Thread.sleep(2000)
+            }
+        }
+        throw LanUnavailable("Direct send did not finish")
+    }
+}
+
+object SendScheduler {
+    private const val WORK_NAME = "cloudwind-send-to-pc"
+
+    fun enqueueBackground(context: Context) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val req = OneTimeWorkRequestBuilder<SendWorker>()
+            .setConstraints(constraints)
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(WORK_NAME, ExistingWorkPolicy.REPLACE, req)
+    }
+}
+
+class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        if (!running.compareAndSet(false, true)) return@withContext Result.retry()
+        try {
+            val ctx = applicationContext
+            val runner = SendRunner(ctx)
+            when (val res = runner.sendJobs(shouldStop = { isStopped })) {
+                is SendRunner.Result.Sent -> {
+                    val total = res.directCount + res.cloudCount
+                    if (total > 0) {
+                        val route = when {
+                            res.directCount > 0 && res.cloudCount == 0 -> "Sent directly over Wi-Fi"
+                            res.cloudCount > 0 && res.directCount == 0 -> "Sent via Cloud inbox"
+                            else -> "${res.directCount} direct · ${res.cloudCount} via Cloud"
+                        }
+                        Notifications.showSendResult(
+                            ctx,
+                            "Sent $total file${if (total == 1) "" else "s"} to PC",
+                            route,
+                        )
+                    }
+                    if (res.remaining > 0) Result.retry() else Result.success()
+                }
+                is SendRunner.Result.QueuedOffline -> Result.retry()
+                is SendRunner.Result.Failed -> {
+                    Notifications.showSendResult(ctx, "Send to PC failed", res.message)
+                    Result.failure()
+                }
+                SendRunner.Result.NotPaired -> Result.failure()
+            }
+        } finally {
+            running.set(false)
+        }
+    }
+
+    companion object {
+        val running = AtomicBoolean(false)
+    }
+}

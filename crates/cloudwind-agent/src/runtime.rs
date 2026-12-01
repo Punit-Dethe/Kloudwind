@@ -4,7 +4,7 @@
 
 use std::{
     collections::VecDeque,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Condvar, Mutex,
@@ -15,7 +15,10 @@ use std::{
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::remote::Health;
+use crate::{
+    drops::{temp_dir_for, MAX_QUICK_TTL_SECS, MIN_QUICK_TTL_SECS},
+    remote::Health,
+};
 
 const MAX_RECENT: usize = 50;
 
@@ -64,6 +67,8 @@ pub struct StatusSnapshot {
     pub last_sync_error: Option<String>,
     pub last_hint_error: Option<String>,
     pub library: String,
+    pub receive_dir: String,
+    pub quick_send_count: usize,
     pub lan_port: u16,
     pub lan_ips: Vec<String>,
     pub cert_fingerprint: String,
@@ -83,6 +88,9 @@ pub struct SettingsSnapshot {
     pub sync_interval_secs: u64,
     pub organize_by_folder: bool,
     pub library: String,
+    pub receive_dir: String,
+    pub temp_dir: String,
+    pub quick_send_ttl_secs: u64,
     pub lan_port: u16,
     pub ui_port: u16,
     pub config_path: String,
@@ -98,6 +106,8 @@ pub struct SettingsPatch {
     pub sync_interval_secs: Option<u64>,
     pub organize_by_folder: Option<bool>,
     pub library: Option<String>,
+    pub receive_dir: Option<String>,
+    pub quick_send_ttl_secs: Option<u64>,
     pub ui_port: Option<u16>,
 }
 
@@ -111,6 +121,7 @@ struct Live {
     session_cloud: u64,
     recent: VecDeque<ActivityEvent>,
     library: PathBuf,
+    receive_dir: PathBuf,
     ui_port: u16,
 }
 
@@ -124,6 +135,7 @@ pub struct Runtime {
     pub ui_url: String,
     interval_secs: AtomicU64,
     organize_by_folder: AtomicBool,
+    quick_send_ttl_secs: AtomicU64,
     live: Mutex<Live>,
     tray_thread_id: AtomicU32,
     tray_autostart_dirty: AtomicBool,
@@ -137,9 +149,12 @@ fn now_secs() -> u64 {
 }
 
 impl Runtime {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_path: Option<PathBuf>,
         library: PathBuf,
+        receive_dir: PathBuf,
+        quick_send_ttl_secs: u64,
         lan_port: u16,
         ui_port: u16,
         interval_secs: u64,
@@ -159,6 +174,7 @@ impl Runtime {
             ui_url,
             interval_secs: AtomicU64::new(interval_secs.clamp(10, 3600)),
             organize_by_folder: AtomicBool::new(organize_by_folder),
+            quick_send_ttl_secs: AtomicU64::new(quick_send_ttl_secs.clamp(MIN_QUICK_TTL_SECS, MAX_QUICK_TTL_SECS)),
             live: Mutex::new(Live {
                 syncing: false,
                 last_check_at: None,
@@ -169,6 +185,7 @@ impl Runtime {
                 session_cloud: 0,
                 recent: VecDeque::new(),
                 library,
+                receive_dir,
                 ui_port,
             }),
             tray_thread_id: AtomicU32::new(0),
@@ -207,6 +224,14 @@ impl Runtime {
 
     pub fn library_path(&self) -> PathBuf {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).library.clone()
+    }
+
+    pub fn receive_dir(&self) -> PathBuf {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).receive_dir.clone()
+    }
+
+    pub fn quick_send_ttl_secs(&self) -> u64 {
+        self.quick_send_ttl_secs.load(Ordering::Relaxed)
     }
 
     pub fn interval_secs(&self) -> u64 {
@@ -259,6 +284,18 @@ impl Runtime {
         push_event(&mut g.recent, "cloud", name.to_string());
     }
 
+    pub fn record_drop(&self, name: &str, is_quick: bool, is_direct: bool) {
+        let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if is_direct {
+            g.session_direct += 1;
+        } else {
+            g.session_cloud += 1;
+        }
+        let kind = if is_quick { "quick" } else { "saved" };
+        let prefix = if is_quick { "Quick Send" } else { "Save to PC" };
+        push_event(&mut g.recent, kind, format!("{prefix} / {name}"));
+    }
+
     pub fn record_error(&self, msg: String) {
         let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         push_event(&mut g.recent, "error", msg);
@@ -269,7 +306,13 @@ impl Runtime {
         push_event(&mut g.recent, "info", msg);
     }
 
-    pub fn snapshot(&self, total_stored: usize, backed_off: usize, lan_ips: Vec<String>) -> StatusSnapshot {
+    pub fn snapshot(
+        &self,
+        total_stored: usize,
+        backed_off: usize,
+        quick_send_count: usize,
+        lan_ips: Vec<String>,
+    ) -> StatusSnapshot {
         let g = self.live.lock().unwrap_or_else(|e| e.into_inner());
         StatusSnapshot {
             started_at: self.started_at,
@@ -279,6 +322,8 @@ impl Runtime {
             last_sync_error: g.last_sync_error.clone(),
             last_hint_error: g.last_hint_error.clone(),
             library: g.library.display().to_string(),
+            receive_dir: g.receive_dir.display().to_string(),
+            quick_send_count,
             lan_port: self.lan_port,
             lan_ips,
             cert_fingerprint: self.cert_fingerprint.clone(),
@@ -300,6 +345,9 @@ impl Runtime {
             sync_interval_secs: self.interval_secs(),
             organize_by_folder: self.organize_by_folder(),
             library: g.library.display().to_string(),
+            receive_dir: g.receive_dir.display().to_string(),
+            temp_dir: temp_dir_for(&g.receive_dir).display().to_string(),
+            quick_send_ttl_secs: self.quick_send_ttl_secs(),
             lan_port: self.lan_port,
             ui_port: g.ui_port,
             config_path: self
@@ -325,6 +373,8 @@ impl Runtime {
         let mut persist_cfg = false;
         let mut new_interval: Option<u64> = None;
         let mut new_library: Option<PathBuf> = None;
+        let mut new_receive_dir: Option<PathBuf> = None;
+        let mut new_quick_ttl: Option<u64> = None;
         let mut new_ui_port: Option<u16> = None;
         let mut new_organize: Option<bool> = None;
 
@@ -354,6 +404,26 @@ impl Runtime {
             persist_cfg = true;
         }
 
+        if let Some(ref recv) = patch.receive_dir {
+            let trimmed = recv.trim();
+            if trimmed.is_empty() {
+                bail!("received files folder path cannot be empty");
+            }
+            let p = PathBuf::from(trimmed);
+            std::fs::create_dir_all(&p)?;
+            new_receive_dir = Some(p);
+            persist_cfg = true;
+        }
+
+        if let Some(ttl) = patch.quick_send_ttl_secs {
+            if !(MIN_QUICK_TTL_SECS..=MAX_QUICK_TTL_SECS).contains(&ttl) {
+                bail!("Quick Send auto-delete must be between 5 minutes and 30 days");
+            }
+            self.quick_send_ttl_secs.store(ttl, Ordering::Relaxed);
+            new_quick_ttl = Some(ttl);
+            persist_cfg = true;
+        }
+
         if let Some(port) = patch.ui_port {
             if port < 1024 {
                 bail!("dashboard port must be between 1024 and 65535");
@@ -364,11 +434,22 @@ impl Runtime {
 
         if persist_cfg {
             if let Some(cfg_path) = &self.config_path {
-                crate::update_config_file(cfg_path, new_library.as_deref(), new_interval, new_ui_port, new_organize)?;
+                crate::update_config_file(
+                    cfg_path,
+                    new_library.as_deref(),
+                    new_receive_dir.as_deref(),
+                    new_quick_ttl,
+                    new_interval,
+                    new_ui_port,
+                    new_organize,
+                )?;
             }
             let mut g = self.live.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(p) = new_library {
                 g.library = p;
+            }
+            if let Some(p) = new_receive_dir {
+                g.receive_dir = p;
             }
             if let Some(port) = new_ui_port {
                 g.ui_port = port;
@@ -464,5 +545,25 @@ pub fn open_target(target: &str) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Reveal a specific file in the OS file manager (highlights the file in Windows Explorer / macOS Finder).
+pub fn reveal_in_folder(path: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
     }
 }

@@ -119,6 +119,11 @@ impl State {
         self.dir.join("lan").join(format!("{sha256}.part"))
     }
 
+    /// Separate partial path for Send-to-PC transfers so they never collide with photo backups.
+    pub fn lan_drop_part_path(&self, sha256: &str) -> PathBuf {
+        self.dir.join("lan").join(format!("drop-{sha256}.part"))
+    }
+
     pub fn has_seen(&self, sha256: &str) -> bool {
         self.inner.lock().unwrap().seen.contains(&SeenKey::parse(sha256))
     }

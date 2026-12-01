@@ -84,6 +84,20 @@ class CryptoTest {
         Crypto.encrypt(key, "secret-name.jpg", null, { ByteArrayInputStream(byteArrayOf(1)) }, ct, 64)
         assertFalse(String(ct.toByteArray(), Charsets.ISO_8859_1).contains("secret"))
     }
+
+    @Test
+    fun roundtrips_delivery_mode() {
+        for (mode in listOf(Meta.DELIVERY_SAVE, Meta.DELIVERY_QUICK)) {
+            val data = "send-to-pc payload".toByteArray()
+            val ct = ByteArrayOutputStream()
+            val meta = Crypto.encrypt(key, "doc.pdf", 123L, { ByteArrayInputStream(data) }, ct, 64, delivery = mode)
+            assertEquals(mode, meta.delivery)
+            val out = ByteArrayOutputStream()
+            val back = Crypto.decrypt(key, ByteArrayInputStream(ct.toByteArray()), out)
+            assertEquals(mode, back.delivery)
+            assertContentEquals(data, out.toByteArray())
+        }
+    }
 }
 
 class PairingTest {

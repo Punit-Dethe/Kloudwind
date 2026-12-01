@@ -205,6 +205,22 @@
       color: var(--blue);
       font-weight: 600;
     }
+    .side-badge {
+      margin-left: auto;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 99px;
+      background: var(--orange);
+      color: #fff;
+      font-size: 11.5px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    .side-badge.show { display: inline-flex; }
 
     /* Sidebar Quick Actions */
     .side-section-label {
@@ -734,7 +750,7 @@
     .seg-bar {
       position: relative;
       display: grid;
-      grid-template-columns: repeat(5, 1fr);
+      grid-template-columns: repeat(var(--sn, 5), 1fr);
       width: 100%;
       height: 36px;
       padding: 2.5px;
@@ -746,7 +762,7 @@
       top: 2.5px;
       bottom: 2.5px;
       left: 2.5px;
-      width: calc((100% - 5px) / 5);
+      width: calc((100% - 5px) / var(--sn, 5));
       border-radius: 7.5px;
       background: var(--seg-thumb);
       box-shadow: var(--seg-shadow);
@@ -791,6 +807,117 @@
     }
     .tinted-btn:active:not(:disabled) { transform: scale(0.96); }
     .tinted-btn:disabled { opacity: 0.55; cursor: default; }
+
+    /* ---------- Received / Quick Send Rows ---------- */
+    .quiet-btn {
+      height: 32px;
+      padding: 0 12px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--fill);
+      color: var(--ink);
+      transition: background-color 0.16s, transform 0.14s;
+    }
+    .quiet-btn:hover { background: var(--fill-2); }
+    .quiet-btn:active { transform: scale(0.97); }
+
+    .sec-link {
+      text-transform: none;
+      letter-spacing: 0;
+      font-weight: 500;
+      color: var(--ink-2);
+      transition: color 0.15s;
+    }
+    .sec-link:hover { color: var(--blue); }
+
+    .drop-item {
+      position: relative;
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+    .drop-item + .drop-item::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      right: 0;
+      left: 56px;
+      height: 0.5px;
+      background: var(--hair);
+    }
+    .drop-info {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-width: 0;
+      flex: 1;
+    }
+    .drop-glyph {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--fill);
+      color: var(--ink-2);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .drop-glyph.temp { background: var(--orange-tint); color: var(--orange-text); }
+    .drop-text {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .drop-name {
+      font-size: 14.5px;
+      font-weight: 500;
+      color: var(--ink);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: left;
+    }
+    .drop-name:hover { color: var(--blue); }
+    .drop-meta {
+      font-size: 12.5px;
+      color: var(--ink-2);
+      font-variant-numeric: tabular-nums;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .drop-meta .soon { color: var(--orange-text); font-weight: 500; }
+    .drop-actions {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .act-btn {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--ink-2);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.15s, color 0.15s, transform 0.14s;
+    }
+    .act-btn:hover { background: var(--fill); color: var(--ink); }
+    .act-btn:active { transform: scale(0.96); }
+    .act-btn.save { background: var(--blue-tint); color: var(--blue); font-weight: 600; }
+    .act-btn.save:hover { filter: brightness(1.06); }
+    .act-btn.del { width: 30px; padding: 0; color: var(--ink-3); }
+    .act-btn.del:hover { background: var(--red-tint); color: var(--red); }
 
     .sys-kv {
       position: relative;
@@ -974,6 +1101,11 @@
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 18.5H7.2a4.7 4.7 0 0 1-.8-9.33A6 6 0 0 1 18 10a4.2 4.2 0 0 1-.5 8.5Z"/><path d="M12 16.5v-5M9.6 13.6 12 11.2l2.4 2.4"/></svg>
           <span>Overview</span>
         </button>
+        <button class="side-item" data-tab="received" role="tab" aria-selected="false">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v11m0 0-4-4m4 4 4-4"/><path d="M4 15.5v2A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5v-2"/></svg>
+          <span>Received</span>
+          <span class="side-badge" id="badge-quick">0</span>
+        </button>
         <button class="side-item" data-tab="settings" role="tab" aria-selected="false">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>
           <span>Settings</span>
@@ -1127,6 +1259,34 @@
         </div>
       </section>
 
+      <!-- ==================== RECEIVED (SEND TO PC & QUICK SEND) ==================== -->
+      <section id="view-received" class="view">
+        <div class="page-head">
+          <h1 class="page-title">Received</h1>
+          <button class="quiet-btn" id="btn-open-recv" type="button">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h3.2a2 2 0 0 1 1.5.7l1.1 1.3h7.2A2.5 2.5 0 0 1 21 9.5v7a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5Z"/></svg>
+            <span>Open Folder</span>
+          </button>
+        </div>
+
+        <div class="group">
+          <div class="sec-head">
+            <span>Temporary</span>
+            <button class="sec-link" id="quick-ttl-hint" type="button" title="Change auto-delete timer">24h</button>
+          </div>
+          <div class="card" id="quick-list">
+            <div class="empty"><b>No temporary files</b>Quick Send files appear here.</div>
+          </div>
+        </div>
+
+        <div class="group">
+          <div class="sec-head"><span>Saved</span></div>
+          <div class="card" id="saved-list">
+            <div class="empty"><b>No saved files</b>Files saved from your phone appear here.</div>
+          </div>
+        </div>
+      </section>
+
       <!-- ==================== SETTINGS (FULL-WIDTH STACKED) ==================== -->
       <section id="view-settings" class="view">
         <div class="page-head">
@@ -1272,6 +1432,68 @@
           </div>
 
           <div class="group">
+            <div class="sec-head"><span>Send to PC</span></div>
+            <div class="card has-tiles">
+              <div class="row-wrap" id="wrap-receive">
+                <button class="row" type="button" data-toggle="wrap-receive">
+                  <div class="row-left">
+                    <span class="tile blue" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10m0 0-3.5-3.5M12 14l3.5-3.5"/><path d="M4 16v1.5A2.5 2.5 0 0 0 6.5 20h11a2.5 2.5 0 0 0 2.5-2.5V16"/></svg>
+                    </span>
+                    <span class="row-label">Received Folder</span>
+                    <span class="info-btn" data-info="info-receive" role="button" tabindex="0" aria-label="About Received Folder"></span>
+                  </div>
+                  <span class="row-val mono">
+                    <span class="trunc" id="receive-label">—</span>
+                    <svg class="chev" width="8" height="14" viewBox="0 0 9 15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m1.5 1.5 6 6-6 6"/></svg>
+                  </span>
+                </button>
+                <div class="acc" id="info-receive"><div>
+                  <p class="info-note">Where shared files land. Temporary Quick Send files go in its <code>Temp</code> subfolder.</p>
+                </div></div>
+                <div class="acc" id="drop-receive"><div>
+                  <div class="drop-row">
+                    <input type="text" class="field mono" id="set-receive" placeholder="C:\Users\You\Downloads\Cloudwind">
+                    <button class="tinted-btn" id="btn-save-receive" type="button">Save</button>
+                  </div>
+                </div></div>
+              </div>
+
+              <div class="row-wrap" id="wrap-ttl">
+                <button class="row" type="button" data-toggle="wrap-ttl">
+                  <div class="row-left">
+                    <span class="tile orange" aria-hidden="true">
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 1.8"/></svg>
+                    </span>
+                    <span class="row-label">Keep Temporary Files</span>
+                    <span class="info-btn" data-info="info-ttl" role="button" tabindex="0" aria-label="About Keep Temporary Files"></span>
+                  </div>
+                  <span class="row-val">
+                    <span id="ttl-label">24h</span>
+                    <svg class="chev" width="8" height="14" viewBox="0 0 9 15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m1.5 1.5 6 6-6 6"/></svg>
+                  </span>
+                </button>
+                <div class="acc" id="info-ttl"><div>
+                  <p class="info-note">Deletes files in <code>Temp</code> after this time unless saved.</p>
+                </div></div>
+                <div class="acc" id="drop-ttl"><div>
+                  <div class="drop-row">
+                    <div class="seg-bar" id="ttl-seg" style="--sn:6;" role="radiogroup" aria-label="Keep temporary files duration">
+                      <div class="seg-thumb" aria-hidden="true"></div>
+                      <button class="seg-opt" type="button" data-ttl="3600">1h</button>
+                      <button class="seg-opt" type="button" data-ttl="21600">6h</button>
+                      <button class="seg-opt" type="button" data-ttl="43200">12h</button>
+                      <button class="seg-opt on" type="button" data-ttl="86400">24h</button>
+                      <button class="seg-opt" type="button" data-ttl="259200">3d</button>
+                      <button class="seg-opt" type="button" data-ttl="604800">7d</button>
+                    </div>
+                  </div>
+                </div></div>
+              </div>
+            </div>
+          </div>
+
+          <div class="group">
             <div class="sec-head"><span>Windows App &amp; System</span></div>
             <div class="card has-tiles">
               <div class="row-wrap">
@@ -1343,8 +1565,10 @@
   <script>
     const $ = id => document.getElementById(id);
     const INTERVALS = [30, 60, 120, 300, 600];
+    const TTLS = [3600, 21600, 43200, 86400, 259200, 604800];
     let toastTimer = null;
     let actFilter = "all";
+    let activeTab = "overview";
     let lastStatus = null;
 
     const INFO_SVG = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9.2"/><circle cx="12" cy="8.2" r="1.2" fill="currentColor" stroke="none"/><path d="M12 11.4v5.1"/></svg>`;
@@ -1353,6 +1577,8 @@
     const ACT_ICONS = {
       direct: `<span class="tile green"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M2.5 9a14 14 0 0 1 19 0M5.8 12.6a9 9 0 0 1 12.4 0M9.2 16.1a4 4 0 0 1 5.6 0"/><circle cx="12" cy="19.4" r="1" fill="currentColor"/></svg></span>`,
       cloud: `<span class="tile blue"><svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M17.5 19H7a4.5 4.5 0 0 1-.6-8.96A6 6 0 0 1 18 10.5a4.25 4.25 0 0 1-.5 8.5Z"/></svg></span>`,
+      quick: `<span class="tile orange"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.8"/></svg></span>`,
+      saved: `<span class="tile blue"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v10m0 0-3.5-3.5M12 14l3.5-3.5"/><path d="M5 17.5h14"/></svg></span>`,
       error: `<span class="tile red"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M12 8v5"/><circle cx="12" cy="16.8" r="1" fill="currentColor" stroke="none"/></svg></span>`,
       info: `<span class="tile slate"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="8.2" r="1" fill="currentColor" stroke="none"/><path d="M12 11.4v5.1"/></svg></span>`,
     };
@@ -1390,6 +1616,25 @@
       return secs + "s";
     }
 
+    function fmtTtl(secs) {
+      if (secs < 3600) return Math.round(secs / 60) + "m";
+      if (secs < 86400) return (secs / 3600) + "h";
+      if (secs === 86400) return "24h";
+      return Math.round(secs / 86400) + "d";
+    }
+
+    function fmtRemaining(secs) {
+      if (secs <= 0) return "expiring";
+      if (secs < 60) return "<1m left";
+      if (secs < 3600) return `${Math.floor(secs / 60)}m left`;
+      const h = Math.floor(secs / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      if (h < 24) return m > 0 && h < 6 ? `${h}h ${m}m left` : `${h}h left`;
+      const d = Math.floor(h / 24);
+      const rh = h % 24;
+      return rh > 0 ? `${d}d ${rh}h left` : `${d}d left`;
+    }
+
     function esc(s) {
       return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
     }
@@ -1418,6 +1663,7 @@
     document.querySelectorAll(".side-item").forEach(btn => {
       btn.addEventListener("click", () => {
         const target = btn.dataset.tab;
+        activeTab = target;
         document.querySelectorAll(".side-item").forEach(b => {
           b.classList.toggle("on", b === btn);
           b.setAttribute("aria-selected", b === btn ? "true" : "false");
@@ -1425,6 +1671,7 @@
         document.querySelectorAll(".view").forEach(v => v.classList.remove("active"));
         $("view-" + target).classList.add("active");
         if (target === "settings") loadSettings();
+        if (target === "received") loadDrops();
       });
     });
 
@@ -1516,7 +1763,7 @@
         const icon = ACT_ICONS[ev.kind] || ACT_ICONS.info;
         const msg = String(ev.message || "");
         const slash = msg.indexOf("/");
-        const labelHtml = (ev.kind === "direct" || ev.kind === "cloud") && slash > 0
+        const labelHtml = (ev.kind === "direct" || ev.kind === "cloud" || ev.kind === "quick" || ev.kind === "saved") && slash > 0
           ? `<span class="act-name"><span class="act-folder">${esc(msg.slice(0, slash))} /</span><span class="act-file">${esc(msg.slice(slash + 1))}</span></span>`
           : `<span class="row-label">${esc(msg)}</span>`;
         return `
@@ -1543,6 +1790,123 @@
           <div class="tree-note">Flat library mode — every verified file lands directly inside the root folder.</div>`;
       $("tree-preview").innerHTML = `<div class="tree-root">${esc(root)}${sep}</div>${rows}`;
     }
+
+    /* ---------- Received / Drops ---------- */
+    const TEMP_ICON = `<span class="drop-glyph temp"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.7"/></svg></span>`;
+    const FILE_ICON = `<span class="drop-glyph"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.5A2 2 0 0 0 5.5 5.5v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.5Z"/><path d="M14 3.5V8.5h4.5"/></svg></span>`;
+    const CLOSE_ICON = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>`;
+
+    async function loadDrops() {
+      try {
+        const res = await fetch("/api/drops", { cache: "no-store" });
+        if (!res.ok) return;
+        renderDrops(await res.json());
+      } catch {}
+    }
+
+    function updateQuickBadge(count) {
+      const badge = $("badge-quick");
+      badge.textContent = String(count || 0);
+      badge.classList.toggle("show", (count || 0) > 0);
+    }
+
+    function renderDrops(d) {
+      $("quick-ttl-hint").textContent = `Clears after ${fmtTtl(d.quick_send_ttl_secs || 86400)}`;
+      updateQuickBadge((d.quick || []).length);
+
+      const qList = $("quick-list");
+      const quick = d.quick || [];
+      if (!quick.length) {
+        qList.innerHTML = `<div class="empty"><b>No temporary files</b>Quick Send files appear here.</div>`;
+      } else {
+        qList.innerHTML = quick.map(it => {
+          const rem = Number(it.remaining_secs ?? 0);
+          const remClass = rem < 7200 ? ' class="soon"' : "";
+          return `
+            <div class="drop-item" data-id="${esc(it.id)}">
+              <div class="drop-info">
+                ${TEMP_ICON}
+                <div class="drop-text">
+                  <button class="drop-name" data-drop-act="open" data-id="${esc(it.id)}" type="button" title="${esc(it.name)}">${esc(it.name)}</button>
+                  <div class="drop-meta">${fmtBytes(it.size)} · <span${remClass}>${esc(fmtRemaining(rem))}</span></div>
+                </div>
+              </div>
+              <div class="drop-actions">
+                <button class="act-btn" data-drop-act="open" data-id="${esc(it.id)}" type="button">Open</button>
+                <button class="act-btn save" data-drop-act="save" data-id="${esc(it.id)}" type="button">Save</button>
+                <button class="act-btn del" data-drop-act="delete" data-id="${esc(it.id)}" type="button" aria-label="Delete" title="Delete">${CLOSE_ICON}</button>
+              </div>
+            </div>`;
+        }).join("");
+      }
+
+      const sList = $("saved-list");
+      const saved = d.saved || [];
+      if (!saved.length) {
+        sList.innerHTML = `<div class="empty"><b>No saved files</b>Files saved from your phone appear here.</div>`;
+      } else {
+        sList.innerHTML = saved.map(it => `
+          <div class="drop-item" data-id="${esc(it.id)}">
+            <div class="drop-info">
+              ${FILE_ICON}
+              <div class="drop-text">
+                <button class="drop-name" data-drop-act="open" data-id="${esc(it.id)}" type="button" title="${esc(it.name)}">${esc(it.name)}</button>
+                <div class="drop-meta">${fmtBytes(it.size)} · ${fmtAgo(it.saved_at || it.received_at, d.now)}</div>
+              </div>
+            </div>
+            <div class="drop-actions">
+              <button class="act-btn" data-drop-act="open" data-id="${esc(it.id)}" type="button">Open</button>
+              <button class="act-btn" data-drop-act="reveal" data-id="${esc(it.id)}" type="button">Folder</button>
+            </div>
+          </div>`).join("");
+      }
+    }
+
+    async function handleDropAction(act, id) {
+      const endpoint = {
+        open: "/api/drops/open",
+        reveal: "/api/drops/reveal",
+        save: "/api/drops/save",
+        delete: "/api/drops/delete",
+      }[act];
+      if (!endpoint) return;
+      const res = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        showToast("Error: " + (data.error || "failed"));
+        loadDrops();
+        return;
+      }
+      if (act === "save") {
+        renderDrops(data);
+        showToast("Saved");
+        refresh();
+      } else if (act === "delete") {
+        renderDrops(data);
+        showToast("Deleted");
+        refresh();
+      }
+    }
+
+    $("view-received").addEventListener("click", e => {
+      const btn = e.target.closest("[data-drop-act]");
+      if (!btn) return;
+      handleDropAction(btn.dataset.dropAct, btn.dataset.id);
+    });
+
+    $("quick-ttl-hint").addEventListener("click", () => {
+      document.querySelector('.side-item[data-tab="settings"]')?.click();
+      const wrap = $("wrap-ttl");
+      const drop = $("drop-ttl");
+      if (wrap && drop && !drop.classList.contains("open")) {
+        drop.classList.add("open");
+        wrap.classList.add("is-open");
+      }
+    });
 
     /* ---------- Render Overview ---------- */
     async function refresh() {
@@ -1605,6 +1969,7 @@
 
       $("stored-count").textContent = `${d.total_stored.toLocaleString()} file${d.total_stored === 1 ? "" : "s"}`;
       $("side-stored").textContent = d.total_stored.toLocaleString();
+      updateQuickBadge(d.quick_send_count || 0);
       $("kpi-direct").textContent = String(d.session_direct);
       $("kpi-cloud").textContent = String(d.session_cloud);
 
@@ -1677,6 +2042,16 @@
       $("set-organize").checked = org;
       renderTreePreview(s.library, org);
 
+      const ttl = Number(s.quick_send_ttl_secs || 86400);
+      $("set-receive").value = s.receive_dir || "";
+      $("receive-label").textContent = s.receive_dir || "—";
+      $("ttl-label").textContent = fmtTtl(ttl);
+      const ttlIdx = Math.max(0, TTLS.indexOf(ttl));
+      $("ttl-seg").style.setProperty("--si", ttlIdx);
+      $("ttl-seg").querySelectorAll(".seg-opt").forEach(b => {
+        b.classList.toggle("on", Number(b.dataset.ttl) === ttl);
+      });
+
       $("set-ui-port").value = s.ui_port || 47616;
       $("port-label").textContent = String(s.ui_port || 47616);
 
@@ -1728,6 +2103,17 @@
       patchSettings({ library: $("set-library").value }, "Photo library updated");
     });
 
+    $("btn-save-receive").addEventListener("click", () => {
+      patchSettings({ receive_dir: $("set-receive").value }, "Received folder updated");
+    });
+
+    $("ttl-seg").addEventListener("click", e => {
+      const btn = e.target.closest("[data-ttl]");
+      if (!btn) return;
+      const secs = Number(btn.dataset.ttl);
+      patchSettings({ quick_send_ttl_secs: secs }, `Temporary timer set to ${fmtTtl(secs)}`);
+    });
+
     $("set-organize").addEventListener("change", e => {
       const on = e.target.checked;
       patchSettings({ organize_by_folder: on }, on ? "Organizing into subfolders" : "Saving flat in library root");
@@ -1765,6 +2151,13 @@
     $("btn-folder").addEventListener("click", openLib);
     $("row-open-lib").addEventListener("click", openLib);
 
+    const openRecv = temp => fetch("/api/open-received", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ temp: !!temp }),
+    });
+    $("btn-open-recv").addEventListener("click", () => openRecv(false));
+
     $("btn-pair").addEventListener("click", async () => {
       const dlg = $("pair-dialog");
       $("qr-box").textContent = "Loading…";
@@ -1800,10 +2193,17 @@
       if (timer) return;
       refresh();
       loadSettings();
-      timer = setInterval(() => { if (!document.hidden) refresh(); }, 3000);
+      timer = setInterval(() => {
+        if (document.hidden) return;
+        refresh();
+        if (activeTab === "received") loadDrops();
+      }, 3000);
     }
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) refresh();
+      if (!document.hidden) {
+        refresh();
+        if (activeTab === "received") loadDrops();
+      }
     });
     startPolling();
   </script>

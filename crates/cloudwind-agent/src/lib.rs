@@ -1,4 +1,5 @@
 mod autostart;
+mod drops;
 mod inbox;
 mod install;
 mod lan;
@@ -125,6 +126,13 @@ struct Config {
     /// Place incoming photos into 1-level subfolders (Camera, WhatsApp, etc.). Defaults to true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     organize_by_folder: Option<bool>,
+    /// Folder where "Save to PC" files land (and its `Temp` subfolder holds Quick Send files).
+    /// Defaults to `<Downloads>/Cloudwind`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receive_dir: Option<PathBuf>,
+    /// How long Quick Send temporary files are kept before auto-deletion (seconds, default 24h).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quick_send_ttl_secs: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,6 +177,8 @@ fn load(path: &Path) -> Result<(Config, LibraryKey)> {
 pub(crate) fn update_config_file(
     path: &Path,
     library: Option<&Path>,
+    receive_dir: Option<&Path>,
+    quick_send_ttl_secs: Option<u64>,
     sync_interval_secs: Option<u64>,
     ui_port: Option<u16>,
     organize_by_folder: Option<bool>,
@@ -176,6 +186,12 @@ pub(crate) fn update_config_file(
     let (mut cfg, _) = load(path)?;
     if let Some(lib) = library {
         cfg.library = lib.to_path_buf();
+    }
+    if let Some(recv) = receive_dir {
+        cfg.receive_dir = Some(recv.to_path_buf());
+    }
+    if let Some(ttl) = quick_send_ttl_secs {
+        cfg.quick_send_ttl_secs = Some(ttl);
     }
     if let Some(secs) = sync_interval_secs {
         cfg.sync_interval_secs = Some(secs);
@@ -318,6 +334,12 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     };
 
     let state = Arc::new(state::State::load(&state_dir)?);
+    let drop_store = Arc::new(drops::DropStore::load(&state_dir)?);
+    let receive_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
+    let quick_ttl = cfg.quick_send_ttl_secs.unwrap_or(drops::DEFAULT_QUICK_TTL_SECS);
+    // Clean up any expired Quick Send files on startup.
+    let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let _ = drop_store.sweep_expired(quick_ttl, now_s);
     let identity = lan::load_or_create_identity(&state_dir)?;
     let remote: Option<Arc<RemoteInbox>> = cfg.worker.as_ref().map(|w| Arc::new(RemoteInbox::new(&w.url, &w.agent_token)));
     let link: Option<Arc<dyn lan::CloudLink>> = remote.clone().map(|r| r as Arc<dyn lan::CloudLink>);
@@ -346,6 +368,8 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     let rt = Arc::new(runtime::Runtime::new(
         Some(opts.config_path),
         cfg.library.clone(),
+        receive_dir.clone(),
+        quick_ttl,
         addr.port(),
         ui_port,
         interval,
@@ -357,7 +381,11 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     ));
     rt.record_info(format!("Listening on port {}", addr.port()));
 
-    let receiver = Arc::new(lan::Lan::new(cfg.library.clone(), state.clone(), &key, link).with_runtime(rt.clone()));
+    let receiver = Arc::new(
+        lan::Lan::new(cfg.library.clone(), state.clone(), &key, link)
+            .with_runtime(rt.clone())
+            .with_drops(drop_store.clone(), receive_dir.clone()),
+    );
     let lan_srv_thread = lan_server.clone();
     std::thread::Builder::new()
         .name("lan-srv".into())
@@ -367,11 +395,12 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     if let Some(srv) = &ui_server {
         let rt_web = rt.clone();
         let st_web = state.clone();
+        let dr_web = drop_store.clone();
         let srv_web = srv.clone();
         std::thread::Builder::new()
             .name("web-ui".into())
             .stack_size(256 * 1024)
-            .spawn(move || web::serve(rt_web, st_web, srv_web))?;
+            .spawn(move || web::serve(rt_web, st_web, dr_web, srv_web))?;
     }
 
     if opts.open && !ui_url.is_empty() {
@@ -386,6 +415,7 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
     };
     let rt_sync = rt.clone();
     let st_sync = state.clone();
+    let dr_sync = drop_store.clone();
     let lan_port = addr.port();
     let sync_handle = std::thread::Builder::new()
         .name("sync-loop".into())
@@ -394,8 +424,14 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
             loop {
                 rt_sync.set_syncing(true);
                 let lib = rt_sync.library_path();
+                let recv = rt_sync.receive_dir();
                 let organize = rt_sync.organize_by_folder();
-                match sync::run(inbox.as_ref(), &key, &lib, &st_sync, organize) {
+                let now_s = std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                let swept = dr_sync.sweep_expired(rt_sync.quick_send_ttl_secs(), now_s);
+                if swept > 0 {
+                    rt_sync.record_info(format!("Auto-deleted {swept} expired Quick Send file{}", if swept == 1 { "" } else { "s" }));
+                }
+                match sync::run_with_drops(inbox.as_ref(), &key, &lib, &st_sync, organize, Some((&dr_sync, &recv))) {
                     Ok(r) => {
                         rt_sync.set_sync_error(None);
                         for p in &r.synced {
@@ -410,6 +446,10 @@ fn daemon(cfg: Config, key: LibraryKey, state_dir: PathBuf, opts: RunOpts<'_>) -
                                         .unwrap_or_else(|| p.display().to_string())
                                 });
                             rt_sync.record_cloud(&label);
+                        }
+                        for d in &r.drops {
+                            println!("received {} (cloud, {})", d.path.display(), d.mode.as_str());
+                            rt_sync.record_drop(&d.name, d.mode == drops::DropMode::Quick, false);
                         }
                         for (id, e) in &r.failed {
                             eprintln!("FAILED {id}: {e}");
@@ -526,6 +566,8 @@ pub fn run_cli() -> Result<()> {
                 sync_interval_secs: None,
                 ui_port: None,
                 organize_by_folder: Some(true),
+                receive_dir: None,
+                quick_send_ttl_secs: None,
             };
             fs::create_dir_all(path.parent().unwrap())?;
             write_private(&path, &serde_json::to_vec_pretty(&cfg)?)?;
@@ -562,17 +604,30 @@ pub fn run_cli() -> Result<()> {
         }
         Cmd::Sync => {
             let (cfg, key) = load(&path)?;
-            let st = state::State::load(&state_dir(&path)?)?;
-            let r = sync::run(open_inbox(&cfg)?.as_ref(), &key, &cfg.library, &st, cfg.organize_by_folder.unwrap_or(true))?;
+            let st_dir = state_dir(&path)?;
+            let st = state::State::load(&st_dir)?;
+            let drop_store = drops::DropStore::load(&st_dir)?;
+            let recv_dir = cfg.receive_dir.clone().unwrap_or_else(drops::default_receive_dir);
+            let r = sync::run_with_drops(
+                open_inbox(&cfg)?.as_ref(),
+                &key,
+                &cfg.library,
+                &st,
+                cfg.organize_by_folder.unwrap_or(true),
+                Some((&drop_store, &recv_dir)),
+            )?;
             for p in &r.synced {
                 println!("synced {}", p.display());
+            }
+            for d in &r.drops {
+                println!("received {} ({})", d.path.display(), d.mode.as_str());
             }
             for (id, e) in &r.failed {
                 eprintln!("FAILED {id}: {e}");
             }
             println!(
-                "{} synced, {} duplicate(s) skipped, {} waiting to retry, {} failed",
-                r.synced.len(), r.duplicates, r.backed_off, r.failed.len()
+                "{} synced, {} received, {} duplicate(s) skipped, {} waiting to retry, {} failed",
+                r.synced.len(), r.drops.len(), r.duplicates, r.backed_off, r.failed.len()
             );
             if let Some(w) = &cfg.worker {
                 if let Ok(h) = RemoteInbox::new(&w.url, &w.agent_token).health() {

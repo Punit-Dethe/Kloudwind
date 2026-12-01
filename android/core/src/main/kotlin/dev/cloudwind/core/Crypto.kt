@@ -122,10 +122,12 @@ object Crypto {
         chunk: Int = DEFAULT_CHUNK,
         random: java.security.SecureRandom = java.security.SecureRandom(),
         folder: String? = null,
+        delivery: String? = null,
     ): Meta {
         val (sha, size) = open().use { hash(it) }
         val cleanFolder = folder?.trim()?.ifEmpty { null }
-        val meta = Meta(name, size, sha, modified, cleanFolder)
+        val cleanDelivery = delivery?.trim()?.ifEmpty { null }
+        val meta = Meta(name, size, sha, modified, cleanFolder, cleanDelivery)
         // A file still being written (e.g. a video) can change between the two passes. The PC would
         // reject the mismatch forever, so hash what we actually encrypt and refuse to ship a bad file.
         val md = MessageDigest.getInstance("SHA-256")

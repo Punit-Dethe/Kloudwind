@@ -94,6 +94,11 @@ impl std::fmt::Debug for LibraryKey {
     }
 }
 
+/// Delivery mode constants for `Meta.delivery`.
+/// `None` (default) is normal photo-library backup.
+pub const DELIVERY_SAVE: &str = "save";
+pub const DELIVERY_QUICK: &str = "quick";
+
 /// Metadata stored (encrypted) inside every file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Meta {
@@ -106,6 +111,10 @@ pub struct Meta {
     /// Optional 1-level destination subfolder on the PC (e.g. "Camera", "WhatsApp").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
+    /// Optional delivery mode: `None` = photo library backup, `Some("save")` = Save to PC,
+    /// `Some("quick")` = Quick Send (temporary, auto-deletes on PC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
 }
 
 /// Hash a reader with SHA-256, returning lowercase hex and the byte count.
@@ -161,12 +170,33 @@ pub fn encrypt_in_folder<R: Read, W: Write>(
     name: &str,
     folder: Option<&str>,
     modified: Option<u64>,
+    open: impl FnMut() -> io::Result<R>,
+    dst: W,
+) -> Result<Meta> {
+    encrypt_with_delivery(key, name, folder, None, modified, open, dst)
+}
+
+/// Like [`encrypt_in_folder`], also recording an optional Send-to-PC delivery mode (`"save"` or `"quick"`).
+pub fn encrypt_with_delivery<R: Read, W: Write>(
+    key: &LibraryKey,
+    name: &str,
+    folder: Option<&str>,
+    delivery: Option<&str>,
+    modified: Option<u64>,
     mut open: impl FnMut() -> io::Result<R>,
     dst: W,
 ) -> Result<Meta> {
     let (sha256, size) = hash_reader(open()?)?;
     let clean_folder = folder.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let meta = Meta { name: name.to_string(), size, sha256, modified, folder: clean_folder };
+    let clean_delivery = delivery.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let meta = Meta {
+        name: name.to_string(),
+        size,
+        sha256,
+        modified,
+        folder: clean_folder,
+        delivery: clean_delivery,
+    };
     encrypt_with_meta(key, &meta, open()?, dst, DEFAULT_CHUNK)?;
     Ok(meta)
 }
@@ -350,13 +380,27 @@ mod tests {
     fn roundtrip(data: &[u8], chunk: u32) -> Result<Vec<u8>> {
         let key = LibraryKey::generate();
         let (sha, size) = hash_reader(data)?;
-        let meta = Meta { name: "a.jpg".into(), size, sha256: sha, modified: Some(1), folder: Some("Camera".into()) };
+        let meta = Meta { name: "a.jpg".into(), size, sha256: sha, modified: Some(1), folder: Some("Camera".into()), delivery: None };
         let mut ct = Vec::new();
         encrypt_with_meta(&key, &meta, data, &mut ct, chunk)?;
         let mut out = Vec::new();
         let m = decrypt(&key, &ct[..], &mut out)?;
         assert_eq!(m, meta);
         Ok(out)
+    }
+
+    #[test]
+    fn roundtrips_delivery_modes() {
+        let key = LibraryKey::generate();
+        for mode in [DELIVERY_SAVE, DELIVERY_QUICK] {
+            let mut ct = Vec::new();
+            let m = encrypt_with_delivery(&key, "notes.pdf", None, Some(mode), Some(42), || Ok(&b"hello pdf"[..]), &mut ct).unwrap();
+            assert_eq!(m.delivery.as_deref(), Some(mode));
+            let mut out = Vec::new();
+            let got = decrypt(&key, &ct[..], &mut out).unwrap();
+            assert_eq!(got.delivery.as_deref(), Some(mode));
+            assert_eq!(out, b"hello pdf");
+        }
     }
 
     #[test]
@@ -372,7 +416,7 @@ mod tests {
     #[test]
     fn wrong_key_fails() {
         let (k1, k2) = (LibraryKey::generate(), LibraryKey::generate());
-        let meta = Meta { name: "x".into(), size: 3, sha256: hash_reader(&b"abc"[..]).unwrap().0, modified: None, folder: None };
+        let meta = Meta { name: "x".into(), size: 3, sha256: hash_reader(&b"abc"[..]).unwrap().0, modified: None, folder: None, delivery: None };
         let mut ct = Vec::new();
         encrypt_with_meta(&k1, &meta, &b"abc"[..], &mut ct, 64).unwrap();
         assert!(matches!(decrypt(&k2, &ct[..], io::sink()), Err(Error::Crypto)));
@@ -382,7 +426,7 @@ mod tests {
     fn tampering_and_truncation_detected() {
         let key = LibraryKey::generate();
         let data = vec![7u8; 500];
-        let meta = Meta { name: "x".into(), size: 500, sha256: hash_reader(&data[..]).unwrap().0, modified: None, folder: None };
+        let meta = Meta { name: "x".into(), size: 500, sha256: hash_reader(&data[..]).unwrap().0, modified: None, folder: None, delivery: None };
         let mut ct = Vec::new();
         encrypt_with_meta(&key, &meta, &data[..], &mut ct, 64).unwrap();
         let mut bad = ct.clone();
@@ -410,6 +454,7 @@ mod tests {
             sha256: hash_reader(&b"x"[..]).unwrap().0,
             modified: None,
             folder: Some("PrivateAlbum".into()),
+            delivery: Some(DELIVERY_QUICK.into()),
         };
         let mut ct = Vec::new();
         encrypt_with_meta(&key, &meta, &b"x"[..], &mut ct, 64).unwrap();

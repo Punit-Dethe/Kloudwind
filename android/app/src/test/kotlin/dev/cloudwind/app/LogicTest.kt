@@ -197,4 +197,43 @@ class LogicTest {
         )
         assertEquals(listOf("WhatsApp", "WhatsApp Video", "Camera", "Canva"), suggestions)
     }
+
+    // ---- Send to PC ("Save to PC" + "Quick Send") naming, alias mapping, and staging queue ----
+    @Test fun send_to_pc_naming_and_queue_roundtrip() {
+        assertEquals(SendDelivery.SAVE, SendDelivery.fromComponentName("dev.cloudwind.app.SaveToPcAlias"))
+        assertEquals(SendDelivery.QUICK, SendDelivery.fromComponentName("dev.cloudwind.app.QuickSendAlias"))
+
+        assertEquals("Invoice 2026.pdf", SendNaming.resolveName("Invoice 2026.pdf", null, "application/pdf"))
+        assertEquals("Shared document.pdf", SendNaming.resolveName(null, "12345", "application/pdf"))
+        assertEquals("Shared photo.jpg", SendNaming.resolveName(null, null, "image/jpeg"))
+        assertEquals("Shared link.txt", SendNaming.textFileName("https://example.com/abc"))
+        assertEquals("Shared note.txt", SendNaming.textFileName("Remember to pay rent"))
+        assertEquals("evil_file.pdf", SendNaming.sanitize("../../evil:file.pdf"))
+        assertEquals("short.pdf", SendNaming.shortDisplayName("short.pdf"))
+        val capped = SendNaming.shortDisplayName("WhatsApp_Document_2026_12_01_Signed_Final.pdf", maxChars = 24)
+        assertTrue(capped.length <= 24 && capped.endsWith(".pdf") && capped.contains("…"))
+
+        val dir = java.io.File.createTempFile("cwsendq", "").also { it.delete(); it.mkdirs() }
+        try {
+            val q = SendQueue(dir)
+            val j1 = q.stageText("https://cloudwind.example", SendDelivery.QUICK)
+            val raw = java.io.File(dir, "raw.tmp").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val j2 = q.enqueueStagedFile("My Report (Final).pdf", raw, SendDelivery.SAVE)
+
+            val loaded = SendQueue(dir).list()
+            assertEquals(2, loaded.size)
+            assertEquals("Shared link.txt", loaded[0].name)
+            assertEquals(SendDelivery.QUICK, loaded[0].delivery)
+            assertEquals("My Report (Final).pdf", loaded[1].name)
+            assertEquals(SendDelivery.SAVE, loaded[1].delivery)
+            assertEquals(4L, loaded[1].size)
+
+            q.remove(j1.id)
+            val remaining = SendQueue(dir).list()
+            assertEquals(listOf(j2.id), remaining.map { it.id })
+            assertFalse(q.fileFor(j1).exists())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -20,7 +20,12 @@ use anyhow::{anyhow, bail, Context, Result};
 use cloudwind_core::{base64, hash_reader, LibraryKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{runtime::Runtime, state::State, sync};
+use crate::{
+    drops::{DropMode, DropStore},
+    runtime::Runtime,
+    state::State,
+    sync,
+};
 
 pub const DEFAULT_PORT: u16 = 47615;
 const MAX_JSON_BODY: u64 = 8 << 20;
@@ -149,6 +154,8 @@ pub struct Lan {
     stale_after: Duration,
     cloud_cache: Mutex<Option<(Instant, HashSet<String>)>>,
     runtime: Option<Arc<Runtime>>,
+    drops: Option<Arc<DropStore>>,
+    receive_dir: Option<PathBuf>,
 }
 
 /// Releases ownership when a transfer ends, but only if it still owns the slot.
@@ -178,11 +185,19 @@ impl Lan {
             stale_after: Duration::from_secs(15),
             cloud_cache: Mutex::new(None),
             runtime: None,
+            drops: None,
+            receive_dir: None,
         }
     }
 
     pub fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
         self.runtime = Some(runtime);
+        self
+    }
+
+    pub fn with_drops(mut self, drops: Arc<DropStore>, receive_dir: PathBuf) -> Self {
+        self.drops = Some(drops);
+        self.receive_dir = Some(receive_dir);
         self
     }
 
@@ -255,6 +270,7 @@ impl Lan {
     }
 
     /// Append `body` to the partial file for `sha256` at `offset`; when complete, verify and place it.
+    #[allow(dead_code)]
     pub fn receive(
         &self,
         sha256: &str,
@@ -266,18 +282,44 @@ impl Lan {
         object: Option<&str>,
         body: &mut dyn Read,
     ) -> Result<Received> {
+        self.receive_with_delivery(sha256, size, offset, name, folder, None, modified, object, body)
+    }
+
+    /// Like [`receive`], also supporting Send-to-PC delivery modes (`"save"` | `"quick"`).
+    pub fn receive_with_delivery(
+        &self,
+        sha256: &str,
+        size: u64,
+        offset: u64,
+        name: &str,
+        folder: Option<&str>,
+        delivery: Option<&str>,
+        modified: Option<u64>,
+        object: Option<&str>,
+        body: &mut dyn Read,
+    ) -> Result<Received> {
         if !valid_sha(sha256) {
             bail!("bad hash");
         }
-        if self.state.has_seen(sha256) {
+        let drop_mode = DropMode::parse(delivery);
+        if drop_mode.is_none() && self.state.has_seen(sha256) {
             self.cloud_done(object);
             return Ok(Received::Stored { path: None });
         }
-        let Some(gen) = self.acquire(sha256) else { return Ok(Received::Busy) };
-        let _flight = Flight { lan: self, sha: sha256.to_string(), gen };
+        let flight_key = if drop_mode.is_some() {
+            format!("drop:{sha256}")
+        } else {
+            sha256.to_string()
+        };
+        let Some(gen) = self.acquire(&flight_key) else { return Ok(Received::Busy) };
+        let _flight = Flight { lan: self, sha: flight_key.clone(), gen };
 
-        let part = self.state.lan_part_path(sha256);
-        let have = self.part_len(sha256);
+        let part = if drop_mode.is_some() {
+            self.state.lan_drop_part_path(sha256)
+        } else {
+            self.state.lan_part_path(sha256)
+        };
+        let have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if offset == 0 {
             File::create(&part)?; // start (or restart) from the beginning
         } else if offset != have || offset > size {
@@ -291,7 +333,7 @@ impl Lan {
             match limited.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if !self.write_owned(sha256, gen, &mut out, &buf[..n])? {
+                    if !self.write_owned(&flight_key, gen, &mut out, &buf[..n])? {
                         return Ok(Received::Busy); // a retry took over while we were stalled
                     }
                 }
@@ -301,7 +343,7 @@ impl Lan {
         out.flush()?;
         drop(out);
 
-        let len = self.part_len(sha256);
+        let len = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
         if len < size {
             return Ok(Received::Progress { have: len });
         }
@@ -310,6 +352,25 @@ impl Lan {
             let _ = fs::remove_file(&part);
             return Ok(Received::BadHash);
         }
+
+        if let Some(mode) = drop_mode {
+            let drops = self.drops.as_ref().context("Send to PC drop store not configured")?;
+            let recv_dir = self
+                .runtime
+                .as_ref()
+                .map(|r| r.receive_dir())
+                .or_else(|| self.receive_dir.clone())
+                .unwrap_or_else(crate::drops::default_receive_dir);
+            let entry = drops.place(&recv_dir, &part, name, mode, "direct", modified, sha256)?;
+            println!("received {} (direct, {})", entry.path.display(), mode.as_str());
+            if let Some(rt) = &self.runtime {
+                rt.record_drop(&entry.name, mode == DropMode::Quick, true);
+            }
+            self.cloud_done(object);
+            crate::runtime::trim_memory();
+            return Ok(Received::Stored { path: Some(entry.path) });
+        }
+
         let lib = self.runtime.as_ref().map(|r| r.library_path()).unwrap_or_else(|| self.library.clone());
         let organize = self.runtime.as_ref().map(|r| r.organize_by_folder()).unwrap_or(true);
         let stored = sync::place(&lib, &self.state, &part, name, folder, organize, modified, sha256)?;
@@ -387,8 +448,9 @@ impl Lan {
         };
         let name = get("name").unwrap_or("file");
         let folder = get("folder");
+        let delivery = get("delivery");
         let modified = get("modified").and_then(|v| v.parse().ok());
-        match self.receive(sha, size, offset, name, folder, modified, get("object"), req.as_reader()) {
+        match self.receive_with_delivery(sha, size, offset, name, folder, delivery, modified, get("object"), req.as_reader()) {
             Ok(Received::Progress { have }) => (202, format!(r#"{{"have":{have}}}"#)),
             Ok(Received::Stored { path }) => (200, format!(r#"{{"stored":{}}}"#, path.is_some())),
             Ok(Received::Conflict { have }) => (409, format!(r#"{{"error":"offset_mismatch","have":{have}}}"#)),
@@ -613,5 +675,34 @@ mod tests {
         let b = load_or_create_identity(d.path()).unwrap();
         assert_eq!(a.fingerprint, b.fingerprint);
         assert_eq!(a.fingerprint.len(), 64);
+    }
+
+    #[test]
+    fn direct_send_to_pc_routes_to_receive_dir_and_temp_ignoring_photo_dedup() {
+        let d = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::load(&d.path().join("state")).unwrap());
+        let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
+        let lib = d.path().join("photos");
+        let recv = d.path().join("Downloads").join("Cloudwind");
+        fs::create_dir_all(&lib).unwrap();
+        let lan = Lan::new(lib.clone(), state, &LibraryKey::generate(), None).with_drops(drops.clone(), recv.clone());
+
+        let data = b"shared screenshot bytes".to_vec();
+        let s = sha(&data);
+        // Back up to photo library first.
+        lan.receive(&s, data.len() as u64, 0, "shot.png", None, None, None, &mut Cursor::new(&data)).unwrap();
+        assert!(lib.join("shot.png").exists());
+
+        // Sending the same file via Save to PC & Quick Send still delivers cleanly.
+        let r_save = lan
+            .receive_with_delivery(&s, data.len() as u64, 0, "shot.png", None, Some("save"), None, None, &mut Cursor::new(&data))
+            .unwrap();
+        assert_eq!(r_save, Received::Stored { path: Some(recv.join("shot.png")) });
+
+        let r_quick = lan
+            .receive_with_delivery(&s, data.len() as u64, 0, "shot.png", None, Some("quick"), None, None, &mut Cursor::new(&data))
+            .unwrap();
+        assert_eq!(r_quick, Received::Stored { path: Some(recv.join("Temp").join("shot.png")) });
+        assert_eq!(drops.quick_count(86_400), 1);
     }
 }
