@@ -26,6 +26,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     let item_open = MenuItem::new("Open Dashboard", has_ui, None);
     let item_sync = MenuItem::new("Sync Now", true, None);
     let item_folder = MenuItem::new("Open Photo Folder", true, None);
+    let item_received = MenuItem::new("Open Received Folder", true, None);
     let item_autostart = CheckMenuItem::new(
         "Start with Windows",
         true,
@@ -39,6 +40,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     menu.append(&item_open)?;
     menu.append(&item_sync)?;
     menu.append(&item_folder)?;
+    menu.append(&item_received)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&item_autostart)?;
     menu.append(&PredefinedMenuItem::separator())?;
@@ -47,6 +49,7 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
     let id_open = item_open.id().clone();
     let id_sync = item_sync.id().clone();
     let id_folder = item_folder.id().clone();
+    let id_received = item_received.id().clone();
     let id_autostart = item_autostart.id().clone();
     let id_quit = item_quit.id().clone();
 
@@ -72,6 +75,10 @@ pub fn run(runtime: Arc<Runtime>, has_ui: bool) -> Result<()> {
             rt_menu.trigger_sync();
         } else if ev.id == id_folder {
             open_target(&rt_menu.library_path().display().to_string());
+        } else if ev.id == id_received {
+            let dir = rt_menu.receive_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            open_target(&dir.display().to_string());
         } else if ev.id == id_autostart {
             let want = !crate::autostart::is_enabled();
             let _ = crate::autostart::set_enabled(want);

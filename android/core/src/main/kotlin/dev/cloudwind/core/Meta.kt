@@ -11,8 +11,12 @@ data class Meta(
     val sha256: String,
     val modified: Long? = null,
     val folder: String? = null,
+    val delivery: String? = null,
 ) {
     companion object {
+        const val DELIVERY_SAVE = "save"
+        const val DELIVERY_QUICK = "quick"
+
         // explicitNulls = true so `modified: null` is written, exactly like serde does.
         private val json = Json { explicitNulls = true; encodeDefaults = true; ignoreUnknownKeys = true }
         fun toJson(m: Meta): String = json.encodeToString(serializer(), m)

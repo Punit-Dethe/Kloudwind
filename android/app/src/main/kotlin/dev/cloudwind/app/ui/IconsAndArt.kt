@@ -150,6 +150,30 @@ fun ClockTabIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
 }
 
 @Composable
+fun ReceiveTrayIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
+    Canvas(modifier) {
+        val s = size.minDimension / 24f
+        val stroke = Stroke(width = 2.0f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawLine(tint, Offset(12f * s, 4f * s), Offset(12f * s, 14f * s), 2.0f * s, StrokeCap.Round)
+        val arrow = Path().apply {
+            moveTo(8.5f * s, 10.6f * s)
+            lineTo(12f * s, 14.2f * s)
+            lineTo(15.5f * s, 10.6f * s)
+        }
+        drawPath(arrow, tint, style = stroke)
+        val tray = Path().apply {
+            moveTo(4.5f * s, 16f * s)
+            lineTo(4.5f * s, 17.5f * s)
+            quadraticTo(4.5f * s, 19.5f * s, 6.5f * s, 19.5f * s)
+            lineTo(17.5f * s, 19.5f * s)
+            quadraticTo(19.5f * s, 19.5f * s, 19.5f * s, 17.5f * s)
+            lineTo(19.5f * s, 16f * s)
+        }
+        drawPath(tray, tint, style = stroke)
+    }
+}
+
+@Composable
 fun FilterCircleIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
     Canvas(modifier) {
         val s = size.minDimension / 24f

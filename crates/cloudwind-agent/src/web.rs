@@ -13,7 +13,8 @@ use std::{
 use anyhow::{anyhow, Result};
 
 use crate::{
-    runtime::{open_target, Runtime, SettingsPatch},
+    drops::{temp_dir_for, DropStore},
+    runtime::{open_target, reveal_in_folder, Runtime, SettingsPatch},
     state::State,
 };
 
@@ -45,13 +46,13 @@ pub fn start(port: u16) -> Result<Arc<WebServer>> {
     Ok(Arc::new(WebServer { listener, addr }))
 }
 
-pub fn serve(runtime: Arc<Runtime>, state: Arc<State>, server: Arc<WebServer>) {
+pub fn serve(runtime: Arc<Runtime>, state: Arc<State>, drops: Arc<DropStore>, server: Arc<WebServer>) {
     for conn in server.listener.incoming() {
         if runtime.is_shutdown() {
             break;
         }
         if let Ok(stream) = conn {
-            handle_conn(stream, &runtime, &state);
+            handle_conn(stream, &runtime, &state, &drops);
         }
     }
 }
@@ -78,7 +79,18 @@ fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body
     let _ = stream.flush();
 }
 
-fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State) {
+#[derive(serde::Deserialize)]
+struct DropIdReq {
+    id: String,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct OpenReceivedReq {
+    #[serde(default)]
+    temp: bool,
+}
+
+fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State, drops: &DropStore) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -131,9 +143,114 @@ fn handle_conn(mut stream: TcpStream, runtime: &Runtime, state: &State) {
             write_response(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes());
         }
         ("GET", "/api/status") => {
-            let snap = runtime.snapshot(state.seen_count(), state.failure_count(), crate::local_addrs());
+            let quick_n = drops.quick_count(runtime.quick_send_ttl_secs());
+            let snap = runtime.snapshot(state.seen_count(), state.failure_count(), quick_n, crate::local_addrs());
             let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
             write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        ("GET", "/api/drops") => {
+            let snap = drops.snapshot(&runtime.receive_dir(), runtime.quick_send_ttl_secs());
+            let body = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &body);
+        }
+        ("POST", "/api/drops/save") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            let recv = runtime.receive_dir();
+            match drops.promote(&req.id, &recv) {
+                Ok(item) => {
+                    runtime.record_info(format!("Saved {} to Received folder", item.name));
+                    let snap = drops.snapshot(&recv, runtime.quick_send_ttl_secs());
+                    let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/drops/delete") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            match drops.delete_quick(&req.id) {
+                Ok(_) => {
+                    let snap = drops.snapshot(&runtime.receive_dir(), runtime.quick_send_ttl_secs());
+                    let out = serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", &out);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/drops/open") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            match drops.existing_path(&req.id) {
+                Ok(path) => {
+                    open_target(&path.display().to_string());
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/drops/reveal") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let Ok(req) = serde_json::from_slice::<DropIdReq>(&body) else {
+                write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", br#"{"error":"invalid_json"}"#);
+                return;
+            };
+            match drops.existing_path(&req.id) {
+                Ok(path) => {
+                    reveal_in_folder(&path);
+                    write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
+                }
+                Err(e) => {
+                    let err = serde_json::json!({ "error": format!("{e:#}") }).to_string();
+                    write_response(&mut stream, "404 Not Found", "application/json; charset=utf-8", err.as_bytes());
+                }
+            }
+        }
+        ("POST", "/api/open-received") => {
+            if !is_local_origin(origin.as_deref()) {
+                write_response(&mut stream, "403 Forbidden", "application/json; charset=utf-8", br#"{"error":"forbidden_origin"}"#);
+                return;
+            }
+            let req: OpenReceivedReq = serde_json::from_slice(&body).unwrap_or_default();
+            let dir = if req.temp {
+                temp_dir_for(&runtime.receive_dir())
+            } else {
+                runtime.receive_dir()
+            };
+            let _ = std::fs::create_dir_all(&dir);
+            open_target(&dir.display().to_string());
+            write_response(&mut stream, "200 OK", "application/json; charset=utf-8", br#"{"ok":true}"#);
         }
         ("GET", "/api/settings") => {
             let snap = runtime.settings_snapshot();
@@ -223,13 +340,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn serves_dashboard_status_settings_and_pair_qr() {
+    fn serves_dashboard_status_settings_drops_and_pair_qr() {
         let d = tempfile::tempdir().unwrap();
         let state = Arc::new(State::load(&d.path().join("state")).unwrap());
+        let drops = Arc::new(DropStore::load(&d.path().join("state")).unwrap());
         state.claim("a".repeat(64).as_str()).unwrap();
+        let recv = d.path().join("Downloads").join("Cloudwind");
         let rt = Arc::new(Runtime::new(
             None,
             d.path().join("photos"),
+            recv.clone(),
+            86_400,
             47615,
             47616,
             60,
@@ -241,12 +362,20 @@ mod tests {
         ));
         rt.record_direct("IMG_0001.jpg", false);
 
+        // Seed one Quick Send item.
+        let tmp = d.path().join("q.tmp");
+        std::fs::write(&tmp, b"quick bytes").unwrap();
+        let q_item = drops
+            .place(&recv, &tmp, "invoice.pdf", crate::drops::DropMode::Quick, "direct", None, "11")
+            .unwrap();
+
         let server = start(0).unwrap();
         let addr = server.addr();
         let rt2 = rt.clone();
         let st2 = state.clone();
+        let dr2 = drops.clone();
         let srv2 = server.clone();
-        std::thread::spawn(move || serve(rt2, st2, srv2));
+        std::thread::spawn(move || serve(rt2, st2, dr2, srv2));
 
         let base = format!("http://{addr}");
         let html = ureq::get(&format!("{base}/")).call().unwrap().into_string().unwrap();
@@ -254,19 +383,38 @@ mod tests {
 
         let status: serde_json::Value = ureq::get(&format!("{base}/api/status")).call().unwrap().into_json().unwrap();
         assert_eq!(status["total_stored"], 1);
+        assert_eq!(status["quick_send_count"], 1);
         assert_eq!(status["session_direct"], 1);
         assert_eq!(status["recent"][0]["message"], "IMG_0001.jpg");
 
+        // Drops API: list -> save -> moves out of Temp into permanent folder.
+        let listed: serde_json::Value = ureq::get(&format!("{base}/api/drops")).call().unwrap().into_json().unwrap();
+        assert_eq!(listed["quick"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["saved"].as_array().unwrap().len(), 0);
+
+        let after_save: serde_json::Value = ureq::post(&format!("{base}/api/drops/save"))
+            .send_json(serde_json::json!({ "id": q_item.id }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert_eq!(after_save["quick"].as_array().unwrap().len(), 0);
+        assert_eq!(after_save["saved"].as_array().unwrap().len(), 1);
+        assert!(recv.join("invoice.pdf").exists());
+        assert!(!recv.join("Temp").join("invoice.pdf").exists());
+
         let settings: serde_json::Value = ureq::get(&format!("{base}/api/settings")).call().unwrap().into_json().unwrap();
         assert_eq!(settings["sync_interval_secs"], 60);
+        assert_eq!(settings["quick_send_ttl_secs"], 86_400);
 
         let updated: serde_json::Value = ureq::post(&format!("{base}/api/settings"))
-            .send_json(serde_json::json!({ "sync_interval_secs": 120 }))
+            .send_json(serde_json::json!({ "sync_interval_secs": 120, "quick_send_ttl_secs": 43_200 }))
             .unwrap()
             .into_json()
             .unwrap();
         assert_eq!(updated["sync_interval_secs"], 120);
+        assert_eq!(updated["quick_send_ttl_secs"], 43_200);
         assert_eq!(rt.interval_secs(), 120);
+        assert_eq!(rt.quick_send_ttl_secs(), 43_200);
 
         let pair: serde_json::Value = ureq::get(&format!("{base}/api/pair")).call().unwrap().into_json().unwrap();
         assert_eq!(pair["code"], "cloudwind://pair/testpayload");

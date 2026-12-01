@@ -9,6 +9,7 @@ use anyhow::Result;
 use cloudwind_core::{decrypt, LibraryKey};
 
 use crate::{
+    drops::{DropItem, DropMode, DropStore},
     inbox::{Inbox, Receipt},
     state::State,
 };
@@ -16,6 +17,8 @@ use crate::{
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Report {
     pub synced: Vec<PathBuf>,
+    /// Files delivered via Send to PC ("Save to PC" or "Quick Send") pulled from the cloud inbox.
+    pub drops: Vec<DropItem>,
     /// Already had these bytes (same SHA-256): acknowledged without storing a second copy.
     pub duplicates: usize,
     /// Skipped this run because an earlier attempt failed and its backoff hasn't elapsed.
@@ -94,7 +97,7 @@ pub fn safe_name(name: &str) -> String {
 }
 
 /// Pick a path in `dir` that doesn't exist yet: `a.jpg`, `a (1).jpg`, ...
-fn unique_path(dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let first = dir.join(name);
     if !first.exists() {
         return first;
@@ -115,7 +118,20 @@ fn now() -> u64 {
 
 /// Pull everything pending: download (resumable), decrypt, verify the hash, move into place,
 /// then write a receipt. A file is never visible in `library` until it verifies.
+#[allow(dead_code)]
 pub fn run(inbox: &dyn Inbox, key: &LibraryKey, library: &Path, state: &State, organize_by_folder: bool) -> Result<Report> {
+    run_with_drops(inbox, key, library, state, organize_by_folder, None)
+}
+
+/// Like [`run`], also routing Send-to-PC (`delivery = "save" | "quick"`) items into `drops`.
+pub fn run_with_drops(
+    inbox: &dyn Inbox,
+    key: &LibraryKey,
+    library: &Path,
+    state: &State,
+    organize_by_folder: bool,
+    drops: Option<(&DropStore, &Path)>,
+) -> Result<Report> {
     fs::create_dir_all(library)?;
     let mut report = Report::default();
     for id in inbox.pending()? {
@@ -123,14 +139,18 @@ pub fn run(inbox: &dyn Inbox, key: &LibraryKey, library: &Path, state: &State, o
             report.backed_off += 1;
             continue;
         }
-        match pull_one(inbox, key, library, state, &id, organize_by_folder) {
-            Ok(Some(p)) => {
+        match pull_one(inbox, key, library, state, &id, organize_by_folder, drops) {
+            Ok(Pulled::Library(Some(p))) => {
                 state.clear_failure(&id);
                 report.synced.push(p);
             }
-            Ok(None) => {
+            Ok(Pulled::Library(None)) => {
                 state.clear_failure(&id);
                 report.duplicates += 1;
+            }
+            Ok(Pulled::Drop(item)) => {
+                state.clear_failure(&id);
+                report.drops.push(item);
             }
             Err(e) => {
                 state.record_failure(&id, now());
@@ -192,7 +212,7 @@ pub fn place(
 
 /// Rename when possible (same drive); otherwise copy to a hidden name on the library's drive, then rename,
 /// so a photo app never sees a half-copied file.
-fn move_file(from: &Path, to: &Path, sha256: &str) -> Result<()> {
+pub(crate) fn move_file(from: &Path, to: &Path, sha256: &str) -> Result<()> {
     if fs::rename(from, to).is_ok() {
         return Ok(());
     }
@@ -206,7 +226,11 @@ fn move_file(from: &Path, to: &Path, sha256: &str) -> Result<()> {
     Ok(())
 }
 
-/// `Ok(Some(path))` stored a new file, `Ok(None)` it was a duplicate (acknowledged, not stored again).
+enum Pulled {
+    Library(Option<PathBuf>),
+    Drop(DropItem),
+}
+
 fn pull_one(
     inbox: &dyn Inbox,
     key: &LibraryKey,
@@ -214,7 +238,8 @@ fn pull_one(
     state: &State,
     id: &str,
     organize_by_folder: bool,
-) -> Result<Option<PathBuf>> {
+    drops: Option<(&DropStore, &Path)>,
+) -> Result<Pulled> {
     let dl = state.tmp_path(id);
     inbox.fetch(id, &dl)?;
 
@@ -232,10 +257,16 @@ fn pull_one(
         }
     };
 
-    let stored = place(library, state, &tmp, &meta.name, meta.folder.as_deref(), organize_by_folder, meta.modified, &meta.sha256)?;
+    let result = if let (Some(mode), Some((store, recv_dir))) = (DropMode::parse(meta.delivery.as_deref()), drops) {
+        let item = store.place(recv_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256)?;
+        Pulled::Drop(item)
+    } else {
+        let stored = place(library, state, &tmp, &meta.name, meta.folder.as_deref(), organize_by_folder, meta.modified, &meta.sha256)?;
+        Pulled::Library(stored)
+    };
     let _ = fs::remove_file(&dl);
     inbox.put_receipt(id, &Receipt { sha256: meta.sha256, synced_at: now() })?;
-    Ok(stored)
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -369,5 +400,38 @@ mod tests {
         assert_eq!(safe_folder("CON").as_deref(), Some("_CON"));
         assert_eq!(safe_folder("Work: 2026?").as_deref(), Some("Work_ 2026_"));
         assert_eq!(safe_folder("   "), None);
+    }
+
+    #[test]
+    fn cloud_drops_route_to_receive_dir_and_temp_without_photo_dedup() {
+        use cloudwind_core::{encrypt_with_delivery, DELIVERY_QUICK, DELIVERY_SAVE};
+
+        let e = env();
+        let key = LibraryKey::generate();
+        let recv = e._d.path().join("Downloads").join("Cloudwind");
+        let drops = DropStore::load(&e._d.path().join("state")).unwrap();
+
+        // First back up a photo so its hash is in `seen.txt`.
+        upload(&e.inbox, &key, "pic.jpg", b"same bytes");
+        let r0 = run_with_drops(&e.inbox, &key, &e.lib, &e.state, true, Some((&drops, &recv))).unwrap();
+        assert_eq!(r0.synced.len(), 1);
+        assert!(r0.drops.is_empty());
+
+        // Now send the exact same bytes via Save to PC and Quick Send through the cloud.
+        let mut ct_save = Vec::new();
+        encrypt_with_delivery(&key, "pic.jpg", None, Some(DELIVERY_SAVE), None, || Ok(&b"same bytes"[..]), &mut ct_save).unwrap();
+        let id_save = e.inbox.put(&ct_save).unwrap();
+
+        let mut ct_quick = Vec::new();
+        encrypt_with_delivery(&key, "note.pdf", None, Some(DELIVERY_QUICK), None, || Ok(&b"temp pdf"[..]), &mut ct_quick).unwrap();
+        let id_quick = e.inbox.put(&ct_quick).unwrap();
+
+        let r1 = run_with_drops(&e.inbox, &key, &e.lib, &e.state, true, Some((&drops, &recv))).unwrap();
+        assert!(r1.synced.is_empty());
+        assert_eq!(r1.drops.len(), 2);
+        assert!(recv.join("pic.jpg").exists());
+        assert!(recv.join("Temp").join("note.pdf").exists());
+        assert!(e.inbox.root.join(format!("{id_save}.synced.json")).exists());
+        assert!(e.inbox.root.join(format!("{id_quick}.synced.json")).exists());
     }
 }
