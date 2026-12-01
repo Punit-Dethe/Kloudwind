@@ -250,6 +250,31 @@ class LogicTest {
             val remaining = SendQueue(dir).list()
             assertEquals(listOf(j2.id), remaining.map { it.id })
             assertFalse(q.fileFor(j1).exists())
+
+            // In-flight claim prevents duplicate sends between activity and worker.
+            assertTrue(SendQueue.tryClaim(j2.id))
+            assertFalse(SendQueue.tryClaim(j2.id))
+            SendQueue.release(j2.id)
+            assertTrue(SendQueue.tryClaim(j2.id))
+            SendQueue.release(j2.id)
+
+            // Orphaned staging/enc temps older than threshold are cleaned; fresh ones are kept.
+            val oldStage = java.io.File(dir, "stage-old.tmp").apply {
+                writeText("stale")
+                setLastModified(1_000L)
+            }
+            val freshStage = java.io.File(dir, "stage-fresh.tmp").apply {
+                writeText("active")
+                setLastModified(10_000_000L)
+            }
+            val oldEnc = java.io.File(dir, "orphan.enc").apply {
+                writeText("stale-enc")
+                setLastModified(1_000L)
+            }
+            assertEquals(2, q.cleanOrphanTemps(maxAgeMs = 3_600_000L, nowMs = 10_005_000L))
+            assertFalse(oldStage.exists())
+            assertFalse(oldEnc.exists())
+            assertTrue(freshStage.exists())
         } finally {
             dir.deleteRecursively()
         }

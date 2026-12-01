@@ -914,6 +914,7 @@
     }
     .act-btn:hover { background: var(--fill); color: var(--ink); }
     .act-btn:active { transform: scale(0.96); }
+    .act-btn:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
     .act-btn.save { background: var(--blue-tint); color: var(--blue); font-weight: 600; }
     .act-btn.save:hover { filter: brightness(1.06); }
     .act-btn.del { width: 30px; padding: 0; color: var(--ink-3); }
@@ -1649,9 +1650,10 @@
 
     function fmtTtl(secs) {
       if (secs < 3600) return Math.round(secs / 60) + "m";
-      if (secs < 86400) return (secs / 3600) + "h";
+      if (secs < 86400) return secs % 3600 === 0 ? (secs / 3600) + "h" : Math.round(secs / 60) + "m";
       if (secs === 86400) return "24h";
-      return Math.round(secs / 86400) + "d";
+      if (secs % 86400 === 0) return (secs / 86400) + "d";
+      return Math.round(secs / 3600) + "h";
     }
 
     function fmtRemaining(secs) {
@@ -1893,6 +1895,14 @@
       }
     }
 
+    const busyDrops = new Set();
+
+    function setDropRowBusy(id, busy) {
+      document.querySelectorAll(`.drop-item[data-id="${CSS.escape(id)}"] [data-drop-act]`).forEach(el => {
+        el.disabled = busy;
+      });
+    }
+
     async function handleDropAction(act, id) {
       const endpoint = {
         open: "/api/drops/open",
@@ -1901,25 +1911,41 @@
         delete: "/api/drops/delete",
       }[act];
       if (!endpoint) return;
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        showToast("Error: " + (data.error || "failed"));
-        loadDrops();
-        return;
+      const mutating = act === "save" || act === "delete";
+      if (mutating) {
+        if (busyDrops.has(id)) return;
+        busyDrops.add(id);
+        setDropRowBusy(id, true);
       }
-      if (act === "save") {
-        renderDrops(data);
-        showToast("Saved");
-        refresh();
-      } else if (act === "delete") {
-        renderDrops(data);
-        showToast("Deleted");
-        refresh();
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          showToast("Error: " + (data.error || "failed"));
+          loadDrops();
+          return;
+        }
+        if (act === "save") {
+          renderDrops(data);
+          showToast("Saved");
+          refresh();
+        } else if (act === "delete") {
+          renderDrops(data);
+          showToast("Deleted");
+          refresh();
+        }
+      } catch {
+        showToast("Error: agent unreachable");
+        if (mutating) loadDrops();
+      } finally {
+        if (mutating) {
+          busyDrops.delete(id);
+          setDropRowBusy(id, false);
+        }
       }
     }
 
@@ -2119,6 +2145,7 @@
       renderSettings(data);
       showToast(okMsg);
       refresh();
+      if ("receive_dir" in patch || "quick_send_ttl_secs" in patch) loadDrops();
     }
 
     $("set-autostart").addEventListener("change", e => {

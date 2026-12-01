@@ -555,16 +555,28 @@ pub fn trim_memory() {
     }
 }
 
-/// Open a URL or folder in the OS default handler (browser / file explorer).
+/// Open a URL, folder, or file in the OS default handler without invoking a shell (`cmd.exe`),
+/// so filenames containing `&`, `%`, `^`, or spaces are never interpreted as shell metacharacters.
 pub fn open_target(target: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        use std::iter::once;
+        use windows_sys::Win32::UI::{
+            Shell::ShellExecuteW,
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        };
+        let op: Vec<u16> = "open".encode_utf16().chain(once(0)).collect();
+        let file: Vec<u16> = target.encode_utf16().chain(once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -580,8 +592,11 @@ pub fn open_target(target: &str) {
 pub fn reveal_in_folder(path: &Path) {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // Quote the target path via `raw_arg` so paths containing spaces or commas select accurately.
+        let escaped = path.display().to_string().replace('"', "");
         let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
+            .raw_arg(format!("/select,\"{escaped}\""))
             .spawn();
     }
     #[cfg(target_os = "macos")]

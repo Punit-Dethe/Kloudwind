@@ -39,6 +39,7 @@
         <!-- Translucent bottom-sheet host for Android Share menu targets. -->
         <activity
             android:name=".SendToPcActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="false"
             android:excludeFromRecents="true"
             android:taskAffinity=""

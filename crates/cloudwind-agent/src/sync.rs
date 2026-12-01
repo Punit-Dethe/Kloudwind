@@ -338,6 +338,14 @@ fn pull_one(
     organize_by_folder: bool,
     drops: Option<(&DropStore, &Path)>,
 ) -> Result<Pulled> {
+    // If a previous run placed this cloud drop but crashed before `put_receipt`, acknowledge without re-downloading.
+    if let Some((store, _)) = drops {
+        if let Some(existing) = store.find_cloud_id(id) {
+            inbox.put_receipt(id, &Receipt { sha256: existing.sha256.clone(), synced_at: now() })?;
+            return Ok(Pulled::Drop(existing));
+        }
+    }
+
     let dl = state.tmp_path(id);
     inbox.fetch(id, &dl)?;
 
@@ -356,7 +364,7 @@ fn pull_one(
     };
 
     let result = if let (Some(mode), Some((store, recv_dir))) = (DropMode::parse(meta.delivery.as_deref()), drops) {
-        let item = store.place(recv_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256)?;
+        let item = store.place_with_cloud_id(recv_dir, &tmp, &meta.name, mode, "cloud", meta.modified, &meta.sha256, Some(id))?;
         Pulled::Drop(item)
     } else if meta.delivery.as_deref() == Some(DELIVERY_FILES) {
         let target = files_dir.map(PathBuf::from).unwrap_or_else(default_files_dir);

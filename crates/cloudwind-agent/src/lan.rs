@@ -267,6 +267,13 @@ impl Lan {
             if !valid_sha(&it.sha256) {
                 continue;
             }
+            if DropMode::parse(it.delivery.as_deref()).is_some() {
+                // Send-to-PC transfers never skip via photo dedup, but report their partial offset for LAN resume.
+                let part = self.state.lan_drop_part_path(&it.sha256);
+                let offset = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                r.want.push(Want { id: it.id.clone(), offset: if offset <= it.size { offset } else { 0 } });
+                continue;
+            }
             let is_files = it.delivery.as_deref() == Some(DELIVERY_FILES);
             let seen = if is_files {
                 self.state.has_seen_file(&it.sha256)
@@ -771,6 +778,20 @@ mod tests {
             .unwrap();
         assert_eq!(r_quick, Received::Stored { path: Some(recv.join("Temp").join("shot.png")) });
         assert_eq!(drops.quick_count(86_400), 1);
+
+        // Partial drop transfer reports resume offset via plan(delivery = "quick").
+        let big = vec![42u8; 4000];
+        let bs = sha(&big);
+        let p0 = lan
+            .receive_with_delivery(&bs, 4000, 0, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[..1500]))
+            .unwrap();
+        assert_eq!(p0, Received::Progress { have: 1500 });
+        let pl = lan.plan(&[PlanItem { id: "d1".into(), sha256: bs.clone(), size: 4000, object_id: None, delivery: Some("quick".into()) }]);
+        assert_eq!(pl.want, vec![Want { id: "d1".into(), offset: 1500 }]);
+        let p1 = lan
+            .receive_with_delivery(&bs, 4000, 1500, "big.bin", None, Some("quick"), None, None, &mut Cursor::new(&big[1500..]))
+            .unwrap();
+        assert_eq!(p1, Received::Stored { path: Some(recv.join("Temp").join("big.bin")) });
     }
 
     #[test]
