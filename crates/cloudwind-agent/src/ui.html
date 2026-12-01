@@ -639,37 +639,6 @@
     }
     .empty b { display: block; color: var(--ink); font-size: 16px; font-weight: 600; margin-bottom: 5px; }
 
-    /* Live Folder Layout Preview Card in Settings */
-    .tree-preview {
-      padding: 16px 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 9px;
-      font-family: var(--mono);
-      font-size: 12.5px;
-      color: var(--ink-2);
-    }
-    .tree-root { color: var(--ink); font-weight: 600; display: flex; align-items: center; gap: 7px; }
-    .tree-branch {
-      padding-left: 16px;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .tree-folder { color: var(--blue); font-weight: 600; }
-    .tree-file { color: var(--ink-2); }
-    .tree-note {
-      font-family: var(--font);
-      font-size: 12.5px;
-      color: var(--ink-2);
-      padding-top: 8px;
-      border-top: 0.5px solid var(--hair);
-      line-height: 1.45;
-    }
-
     /* ---------- Settings Controls (51x31 Apple Switch, ⓘ Info, 54px Collapsible Rows) ---------- */
     .switch {
       position: relative;
@@ -1457,13 +1426,6 @@
           </div>
 
           <div class="group">
-            <div class="sec-head"><span>Library Layout Preview</span></div>
-            <div class="card">
-              <div class="tree-preview" id="tree-preview"></div>
-            </div>
-          </div>
-
-          <div class="group">
             <div class="sec-head"><span>Send to PC</span></div>
             <div class="card has-tiles">
               <div class="row-wrap" id="wrap-receive">
@@ -1807,23 +1769,6 @@
       }).join("");
     }
 
-    function renderTreePreview(libPath, organize) {
-      const root = (libPath || "X:\\Photos").replace(/[\\/]+$/, "");
-      const sep = root.includes("\\") ? "\\" : "/";
-      const rows = organize
-        ? `
-          <div class="tree-branch">├─ <span class="tree-folder">Camera${sep}</span><span class="tree-file">IMG_4831.jpg</span></div>
-          <div class="tree-branch">├─ <span class="tree-folder">WhatsApp${sep}</span><span class="tree-file">VID_1042.mp4</span></div>
-          <div class="tree-branch">└─ <span class="tree-folder">Canva${sep}</span><span class="tree-file">Design_01.png</span></div>
-          <div class="tree-note">Clean 1-level subfolders — works seamlessly with LibrePhotos, Immich, PhotoPrism, and File Explorer.</div>`
-        : `
-          <div class="tree-branch">├─ <span class="tree-file">IMG_4831.jpg</span></div>
-          <div class="tree-branch">├─ <span class="tree-file">VID_1042.mp4</span></div>
-          <div class="tree-branch">└─ <span class="tree-file">Design_01.png</span></div>
-          <div class="tree-note">Flat library mode — every verified file lands directly inside the root folder.</div>`;
-      $("tree-preview").innerHTML = `<div class="tree-root">${esc(root)}${sep}</div>${rows}`;
-    }
-
     /* ---------- Received / Drops ---------- */
     const TEMP_ICON = `<span class="drop-glyph temp"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 1.7"/></svg></span>`;
     const FILE_ICON = `<span class="drop-glyph"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3.5H7.5A2 2 0 0 0 5.5 5.5v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8.5Z"/><path d="M14 3.5V8.5h4.5"/></svg></span>`;
@@ -2100,7 +2045,6 @@
       $("set-files").value = s.files_dir || "";
       $("files-label").textContent = s.files_dir || "—";
       $("set-organize").checked = org;
-      renderTreePreview(s.library, org);
 
       const ttl = Number(s.quick_send_ttl_secs || 86400);
       $("set-receive").value = s.receive_dir || "";
