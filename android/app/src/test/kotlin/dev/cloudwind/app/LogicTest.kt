@@ -157,6 +157,30 @@ class LogicTest {
         assertTrue(FolderSelection.isSupportedMedia(null, "design.png"))
         assertFalse(FolderSelection.isSupportedMedia("application/octet-stream", ".nomedia"))
         assertFalse(FolderSelection.isSupportedMedia("text/plain", "notes.txt"))
+
+        // Non-media Files Backup filtering and distinct negative ID namespace
+        assertTrue(FolderSelection.isNonMediaBackupFile("report.pdf"))
+        assertTrue(FolderSelection.isNonMediaBackupFile("voice.m4a"))
+        assertTrue(FolderSelection.isNonMediaBackupFile("notes.md"))
+        assertFalse(FolderSelection.isNonMediaBackupFile("IMG_1234.jpg"))
+        assertFalse(FolderSelection.isNonMediaBackupFile("clip.mp4"))
+        assertFalse(FolderSelection.isNonMediaBackupFile(".hidden.pdf"))
+        assertFalse(FolderSelection.isNonMediaBackupFile("file.crdownload"))
+        assertTrue(FolderSelection.isAnyBackupFile("photo_in_custom_folder.png"))
+        assertFalse(FolderSelection.isAnyBackupFile("download.part"))
+
+        val fId = FolderSelection.fileBackupId(FolderSelection.fileBackupKey("Documents", "Work/2026", "report.pdf"))
+        assertTrue(fId < 0L && fId != FolderSelection.safMediaId("Documents/Work/2026/report.pdf"))
+        assertEquals(
+            fId,
+            FolderSelection.fileBackupId(FolderSelection.fileBackupKey("Documents/", "/Work/2026/", "report.pdf")),
+        )
+        assertEquals("Documents/report.pdf", FolderSelection.fileBackupKey("Documents", null, "report.pdf"))
+        assertEquals("Documents/Work/2026/report.pdf", FolderSelection.fileBackupKey("Documents", "Work/2026", "report.pdf"))
+
+        assertEquals("Documents/Work/2026/Taxes", FolderSelection.nestedPcFolder("Documents", "Work/2026/Taxes"))
+        assertEquals("Documents", FolderSelection.nestedPcFolder("Documents", null))
+        assertEquals("WhatsApp/Invoices/2026", FolderSelection.nestedPcFolder("WhatsApp", "../Invoices/./2026"))
     }
 
     // ---- history day bucketing, video duration formatting, and rolling thumbnail cap ----
@@ -232,6 +256,31 @@ class LogicTest {
             val remaining = SendQueue(dir).list()
             assertEquals(listOf(j2.id), remaining.map { it.id })
             assertFalse(q.fileFor(j1).exists())
+
+            // In-flight claim prevents duplicate sends between activity and worker.
+            assertTrue(SendQueue.tryClaim(j2.id))
+            assertFalse(SendQueue.tryClaim(j2.id))
+            SendQueue.release(j2.id)
+            assertTrue(SendQueue.tryClaim(j2.id))
+            SendQueue.release(j2.id)
+
+            // Orphaned staging/enc temps older than threshold are cleaned; fresh ones are kept.
+            val oldStage = java.io.File(dir, "stage-old.tmp").apply {
+                writeText("stale")
+                setLastModified(1_000L)
+            }
+            val freshStage = java.io.File(dir, "stage-fresh.tmp").apply {
+                writeText("active")
+                setLastModified(10_000_000L)
+            }
+            val oldEnc = java.io.File(dir, "orphan.enc").apply {
+                writeText("stale-enc")
+                setLastModified(1_000L)
+            }
+            assertEquals(2, q.cleanOrphanTemps(maxAgeMs = 3_600_000L, nowMs = 10_005_000L))
+            assertFalse(oldStage.exists())
+            assertFalse(oldEnc.exists())
+            assertTrue(freshStage.exists())
         } finally {
             dir.deleteRecursively()
         }

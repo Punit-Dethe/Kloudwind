@@ -63,6 +63,9 @@ pub struct DropItem {
     pub received_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_at: Option<u64>,
+    /// Cloud inbox object ID when pulled from the cloud (prevents duplicates if receipt write retries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -161,9 +164,33 @@ impl DropStore {
         modified: Option<u64>,
         sha256: &str,
     ) -> Result<DropItem> {
-        self.place_at(receive_dir, tmp, name, mode, source, modified, sha256, now_secs())
+        self.place_with_cloud_id(receive_dir, tmp, name, mode, source, modified, sha256, None)
     }
 
+    /// Like [`place`], also recording an optional cloud object ID so a retried cloud pull
+    /// (e.g. if `put_receipt` failed earlier) is idempotent and never stores a duplicate file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn place_with_cloud_id(
+        &self,
+        receive_dir: &Path,
+        tmp: &Path,
+        name: &str,
+        mode: DropMode,
+        source: &str,
+        modified: Option<u64>,
+        sha256: &str,
+        cloud_id: Option<&str>,
+    ) -> Result<DropItem> {
+        self.place_at(receive_dir, tmp, name, mode, source, modified, sha256, cloud_id, now_secs())
+    }
+
+    /// Returns the existing item if a cloud inbox object ID has already been placed into `DropStore`.
+    pub fn find_cloud_id(&self, cloud_id: &str) -> Option<DropItem> {
+        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        items.iter().find(|it| it.cloud_id.as_deref() == Some(cloud_id)).cloned()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn place_at(
         &self,
         receive_dir: &Path,
@@ -173,9 +200,16 @@ impl DropStore {
         source: &str,
         modified: Option<u64>,
         sha256: &str,
+        cloud_id: Option<&str>,
         at: u64,
     ) -> Result<DropItem> {
         let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cid) = cloud_id {
+            if let Some(existing) = items.iter().find(|it| it.cloud_id.as_deref() == Some(cid)) {
+                let _ = fs::remove_file(tmp);
+                return Ok(existing.clone());
+            }
+        }
         let target_dir = match mode {
             DropMode::Save => receive_dir.to_path_buf(),
             DropMode::Quick => temp_dir_for(receive_dir),
@@ -206,6 +240,7 @@ impl DropStore {
             source: source.to_string(),
             received_at: at,
             saved_at: if mode == DropMode::Save { Some(at) } else { None },
+            cloud_id: cloud_id.map(str::to_string),
         };
         items.insert(0, entry.clone());
         prune_saved_history(&mut items);
@@ -242,12 +277,14 @@ impl DropStore {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| items[idx].name.clone());
-        items[idx].mode = DropMode::Save;
-        items[idx].path = dest;
-        items[idx].name = final_name;
-        items[idx].saved_at = Some(at);
+        let mut promoted = items.remove(idx);
+        promoted.mode = DropMode::Save;
+        promoted.path = dest;
+        promoted.name = final_name;
+        promoted.saved_at = Some(at);
 
-        let promoted = items[idx].clone();
+        // Place at the top so newly promoted files appear first in Saved.
+        items.insert(0, promoted.clone());
         prune_saved_history(&mut items);
         Self::persist(&self.manifest_path, &items)?;
         Ok(promoted)
@@ -325,8 +362,19 @@ impl DropStore {
         deleted
     }
 
+    /// Fast count of active Quick Send files. Avoids disk `stat()` calls on every `/api/status`
+    /// poll unless at least one Quick Send item has actually reached its expiry timestamp.
     pub fn quick_count(&self, ttl_secs: u64) -> usize {
-        self.sweep_expired(ttl_secs, now_secs());
+        let now = now_secs();
+        let needs_sweep = {
+            let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+            items
+                .iter()
+                .any(|it| it.mode == DropMode::Quick && now >= it.received_at.saturating_add(ttl_secs))
+        };
+        if needs_sweep {
+            self.sweep_expired(ttl_secs, now);
+        }
         let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
         items.iter().filter(|it| it.mode == DropMode::Quick).count()
     }
@@ -417,17 +465,25 @@ mod tests {
 
         let t1 = write_tmp(d.path(), "t1", b"permanent doc");
         let saved = store
-            .place_at(&recv, &t1, "report.pdf", DropMode::Save, "direct", Some(1_700_000_000), "aa", 1000)
+            .place_at(&recv, &t1, "report.pdf", DropMode::Save, "direct", Some(1_700_000_000), "aa", None, 1000)
             .unwrap();
         assert_eq!(saved.path, recv.join("report.pdf"));
         assert_eq!(fs::read(&saved.path).unwrap(), b"permanent doc");
 
         let t2 = write_tmp(d.path(), "t2", b"quick pic");
         let quick = store
-            .place_at(&recv, &t2, "receipt.jpg", DropMode::Quick, "cloud", None, "bb", 1010)
+            .place_at(&recv, &t2, "receipt.jpg", DropMode::Quick, "cloud", None, "bb", Some("cloud-1"), 1010)
             .unwrap();
         assert_eq!(quick.path, recv.join("Temp").join("receipt.jpg"));
         assert_eq!(fs::read(&quick.path).unwrap(), b"quick pic");
+
+        // Re-placing the exact same cloud_id is idempotent (no duplicate file created).
+        let t2_dup = write_tmp(d.path(), "t2dup", b"quick pic");
+        let same = store
+            .place_at(&recv, &t2_dup, "receipt.jpg", DropMode::Quick, "cloud", None, "bb", Some("cloud-1"), 1020)
+            .unwrap();
+        assert_eq!(same.id, quick.id);
+        assert!(!recv.join("Temp").join("receipt (1).jpg").exists());
 
         // Reloading persists both.
         let reloaded = DropStore::load(&d.path().join("state")).unwrap();
@@ -439,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn promote_moves_quick_file_out_of_temp_to_permanent_folder() {
+    fn promote_moves_quick_file_out_of_temp_to_permanent_folder_at_top() {
         let d = tempfile::tempdir().unwrap();
         let recv = d.path().join("Cloudwind");
         let store = DropStore::load(&d.path().join("state")).unwrap();
@@ -450,7 +506,12 @@ mod tests {
 
         let tmp = write_tmp(d.path(), "t", b"new notes");
         let quick = store
-            .place_at(&recv, &tmp, "notes.txt", DropMode::Quick, "direct", None, "cc", 2000)
+            .place_at(&recv, &tmp, "notes.txt", DropMode::Quick, "direct", None, "cc", None, 2000)
+            .unwrap();
+        // A newer saved file arrives after the quick send.
+        let tmp_newer = write_tmp(d.path(), "tnew", b"newer saved");
+        store
+            .place_at(&recv, &tmp_newer, "other.pdf", DropMode::Save, "direct", None, "c2", None, 2200)
             .unwrap();
         assert!(recv.join("Temp").join("notes.txt").exists());
 
@@ -459,6 +520,10 @@ mod tests {
         assert_eq!(promoted.path, recv.join("notes (1).txt"));
         assert!(!recv.join("Temp").join("notes.txt").exists());
         assert_eq!(fs::read(&promoted.path).unwrap(), b"new notes");
+
+        // Newly promoted file appears first in Saved.
+        let snap = store.snapshot_at(&recv, 3600, 2600);
+        assert_eq!(snap.saved[0].id, promoted.id);
 
         // Sweeping far in the future never touches the promoted file.
         assert_eq!(store.sweep_expired(3600, 999_999), 0);
@@ -473,12 +538,12 @@ mod tests {
 
         let t1 = write_tmp(d.path(), "t1", b"expires soon");
         let q1 = store
-            .place_at(&recv, &t1, "a.png", DropMode::Quick, "direct", None, "d1", 1000)
+            .place_at(&recv, &t1, "a.png", DropMode::Quick, "direct", None, "d1", None, 1000)
             .unwrap();
 
         let t2 = write_tmp(d.path(), "t2", b"newer");
         let q2 = store
-            .place_at(&recv, &t2, "b.png", DropMode::Quick, "direct", None, "d2", 5000)
+            .place_at(&recv, &t2, "b.png", DropMode::Quick, "direct", None, "d2", None, 5000)
             .unwrap();
 
         // Manual file placed by the user directly in Temp must NEVER be auto-deleted.
@@ -504,11 +569,11 @@ mod tests {
 
         let tq = write_tmp(d.path(), "tq", b"temp");
         let q = store
-            .place_at(&recv, &tq, "tmp.pdf", DropMode::Quick, "direct", None, "e1", 1000)
+            .place_at(&recv, &tq, "tmp.pdf", DropMode::Quick, "direct", None, "e1", None, 1000)
             .unwrap();
         let ts = write_tmp(d.path(), "ts", b"perm");
         let s = store
-            .place_at(&recv, &ts, "perm.pdf", DropMode::Save, "direct", None, "e2", 1000)
+            .place_at(&recv, &ts, "perm.pdf", DropMode::Save, "direct", None, "e2", None, 1000)
             .unwrap();
 
         assert!(store.delete_quick(&q.id).unwrap());

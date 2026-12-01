@@ -16,6 +16,7 @@ import dev.cloudwind.core.LanPlanItem
 import dev.cloudwind.core.LanSend
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.Limits
+import dev.cloudwind.core.Meta
 import dev.cloudwind.core.Policy
 import dev.cloudwind.core.ResumeState
 import dev.cloudwind.core.RoutePlanner
@@ -86,12 +87,14 @@ class SyncRunner(private val context: Context) {
         val shouldStop = { isStopped() || SystemClock.elapsedRealtime() > deadline }
 
         val access = MediaAccess.current(context)
-        if (access == MediaAccess.NONE) {
+        val hasFileFolders = settings.selectedFileFolders.isNotEmpty()
+        if (access == MediaAccess.NONE && !hasFileFolders) {
             return fail(Outcome.AuthFailed("Photo access was removed. Allow it again to continue backing up."))
         }
 
         cleanStaging()
-        MediaScanner.scan(context, db, settings)
+        if (access != MediaAccess.NONE) MediaScanner.scan(context, db, settings)
+        FileScanner.scan(context, db, settings)
 
         val gates = settings.gates
         val pass = Pass()
@@ -105,12 +108,13 @@ class SyncRunner(private val context: Context) {
         val settlingIds = HashSet<Long>()
         var minSettleSecs: Long? = null
         for (p in db.byState("pending", newestFirst = true)) {
-            if (!MediaScanner.exists(resolver, p)) {
+            if (!itemExists(resolver, p)) {
                 dropStage(p)
                 deletedIds += p.mediaId
                 continue
             }
-            val rem = SettleWindow.remainingSecs(p.dateModified, nowSecs, delaySecs, ignoreDelay)
+            val itemDelay = if (p.isFileBackup) minOf(delaySecs, 15L) else delaySecs
+            val rem = SettleWindow.remainingSecs(p.dateModified, nowSecs, itemDelay, ignoreDelay)
             if (rem > 0L) {
                 settlingIds += p.mediaId
                 pass.settling++
@@ -185,11 +189,16 @@ class SyncRunner(private val context: Context) {
                     else -> db.setError(p.mediaId, e.message ?: "upload failed")
                 }
             } catch (e: SecurityException) {
+                if (p.isFileBackup || p.docUri != null) {
+                    db.setError(p.mediaId, "folder access revoked")
+                    notice = "Access to “${FolderSelection.displayName(p.relPath)}” was revoked. Re-add it in Folders."
+                    continue
+                }
                 return fail(Outcome.AuthFailed("Photo access was revoked. Grant it again in Settings."))
             } catch (e: Crypto.SourceChangedException) {
                 db.setError(p.mediaId, "still being written")
             } catch (e: IOException) {
-                if (!MediaScanner.exists(resolver, p)) { dropStage(p); db.remove(listOf(p.mediaId)); continue }
+                if (!itemExists(resolver, p)) { dropStage(p); db.remove(listOf(p.mediaId)); continue }
                 return fail(Outcome.Retry(e.message ?: "network error"))
             }
         }
@@ -205,10 +214,14 @@ class SyncRunner(private val context: Context) {
             }
         }
         finish(pass, inboxFull, notice)
-        // Catch any photo whose camera HDR/IS_PENDING write finished while this pass was running.
-        val lateChanges = MediaScanner.scan(context, db, settings)
-        return Outcome.Done(pass.direct + pass.cloud, nextSettleSecs = minSettleSecs, rescanFound = lateChanges > 0)
+        // Catch any photo or file whose write finished while this pass was running.
+        val lateMedia = if (access != MediaAccess.NONE) MediaScanner.scan(context, db, settings) else 0
+        val lateFiles = FileScanner.scan(context, db, settings)
+        return Outcome.Done(pass.direct + pass.cloud, nextSettleSecs = minSettleSecs, rescanFound = (lateMedia + lateFiles) > 0)
     }
+
+    private fun itemExists(resolver: android.content.ContentResolver, p: Photo): Boolean =
+        if (p.isFileBackup) FileScanner.exists(resolver, p) else MediaScanner.exists(resolver, p)
 
     // ============================== direct route ==============================
 
@@ -238,8 +251,15 @@ class SyncRunner(private val context: Context) {
             val (sha, n) = openOriginal(p).use { Crypto.hash(it) }
             db.setHash(p.mediaId, sha, n)
             sha to n
+        } catch (e: SecurityException) {
+            if (p.isFileBackup || p.docUri != null) {
+                db.setError(p.mediaId, "folder access revoked")
+                null
+            } else {
+                throw e
+            }
         } catch (e: IOException) {
-            if (!MediaScanner.exists(context.contentResolver, p)) {
+            if (!itemExists(context.contentResolver, p)) {
                 dropStage(p)
                 db.remove(listOf(p.mediaId))
             }
@@ -248,6 +268,11 @@ class SyncRunner(private val context: Context) {
     }
 
     private fun openOriginal(p: Photo): java.io.InputStream {
+        if (p.filePath != null) {
+            val f = File(p.filePath)
+            if (!f.isFile) throw IOException("cannot open ${p.name}")
+            return f.inputStream()
+        }
         val resolver = context.contentResolver
         if (p.docUri != null) {
             return resolver.openInputStream(Uri.parse(p.docUri))
@@ -293,7 +318,17 @@ class SyncRunner(private val context: Context) {
             }
             if (hashed.isEmpty()) continue
 
-            val plan = lan.plan(hashed.map { (id, t) -> LanPlanItem(id, t.second, t.third, t.first.objectId.takeIf { t.first.state == "uploaded" }) })
+            val plan = lan.plan(
+                hashed.map { (id, t) ->
+                    LanPlanItem(
+                        id = id,
+                        sha256 = t.second,
+                        size = t.third,
+                        object_id = t.first.objectId.takeIf { t.first.state == "uploaded" },
+                        delivery = if (t.first.isFileBackup) Meta.DELIVERY_FILES else null,
+                    )
+                },
+            )
             for (id in plan.have) {
                 val (p, _, n) = hashed[id] ?: continue
                 val now = System.currentTimeMillis() / 1000
@@ -309,7 +344,17 @@ class SyncRunner(private val context: Context) {
                     continue
                 }
                 onProgress(done++, candidates.size, p.name)
-                if (sendDirect(lan, p, sha, n, w.offset, shouldStop)) {
+                val sent = try {
+                    sendDirect(lan, p, sha, n, w.offset, shouldStop)
+                } catch (e: SecurityException) {
+                    if (p.isFileBackup || p.docUri != null) {
+                        db.setError(p.mediaId, "folder access revoked")
+                        false
+                    } else {
+                        throw e
+                    }
+                }
+                if (sent) {
                     val now = System.currentTimeMillis() / 1000
                     db.setSize(p.mediaId, n) // exactly what the PC verified, for the safe-to-delete check
                     db.markSyncedDirect(p.mediaId, now)
@@ -324,13 +369,32 @@ class SyncRunner(private val context: Context) {
      * Send one file, resuming from the byte the PC holds. Wi-Fi blips are common, so a few quick retries come
      * first; if the PC is really gone this throws [LanUnavailable] and the caller falls back to the cloud.
      */
+    private fun destFolderFor(p: Photo): String {
+        val base = settings.pcFolderFor(p.relPath)
+        return if (p.isFileBackup) FolderSelection.nestedPcFolder(base, p.subPath) else base
+    }
+
     private fun sendDirect(lan: LanClient, p: Photo, sha: String, size: Long, startOffset: Long, shouldStop: () -> Boolean): Boolean {
         var offset = startOffset
         var last: IOException? = null
-        val destFolder = settings.pcFolderFor(p.relPath)
+        val destFolder = destFolderFor(p)
+        val delivery = if (p.isFileBackup) Meta.DELIVERY_FILES else null
         repeat(3) { attempt ->
             try {
-                when (val r = lan.send(sha, size, offset, p.name, null, p.objectId.takeIf { p.state == "uploaded" }, { openOriginal(p) }, shouldStop, folder = destFolder)) {
+                when (
+                    val r = lan.send(
+                        sha,
+                        size,
+                        offset,
+                        p.name,
+                        p.dateModified.takeIf { it > 0L },
+                        p.objectId.takeIf { p.state == "uploaded" },
+                        { openOriginal(p) },
+                        shouldStop,
+                        folder = destFolder,
+                        delivery = delivery,
+                    )
+                ) {
                     is LanSend.Stored -> return true
                     is LanSend.Conflict -> offset = r.have
                     is LanSend.Progress -> offset = r.have
@@ -345,7 +409,7 @@ class SyncRunner(private val context: Context) {
                 last = e
                 Thread.sleep(1500L * (attempt + 1))
                 // Ask the PC how much it has, since our idea of the offset may be stale.
-                offset = try { lan.plan(listOf(LanPlanItem("x", sha, size))).want.firstOrNull()?.offset ?: return true } catch (e2: IOException) { throw LanUnavailable("PC unreachable", e2) }
+                offset = try { lan.plan(listOf(LanPlanItem("x", sha, size, delivery = delivery))).want.firstOrNull()?.offset ?: return true } catch (e2: IOException) { throw LanUnavailable("PC unreachable", e2) }
             }
         }
         throw LanUnavailable("direct send kept failing", last)
@@ -376,6 +440,7 @@ class SyncRunner(private val context: Context) {
     }
 
     private fun recordHistoryItem(p: Photo, route: String, status: String, transferredAt: Long, verifiedAt: Long?) {
+        if (p.isFileBackup) return
         val thumb = ThumbCache.ensureThumbnail(context, p)
         val dur = ThumbCache.queryDurationMs(context.contentResolver, p.mediaId, p.isVideo, p.docUri)
         db.recordHistory(p, route = route, status = status, transferredAt = transferredAt, verifiedAt = verifiedAt, thumbFile = thumb, durationMs = dur)
@@ -429,10 +494,19 @@ class SyncRunner(private val context: Context) {
     /** Encrypt to a temp name, then rename, so a half-written file is never mistaken for a staged one. */
     private fun stage(key: ByteArray, p: Photo, dest: File) {
         val tmp = File(stagingDir, "${p.objectId}.tmp")
-        val destFolder = settings.pcFolderFor(p.relPath)
+        val destFolder = destFolderFor(p)
+        val delivery = if (p.isFileBackup) Meta.DELIVERY_FILES else null
         try {
             val meta = tmp.outputStream().buffered().use { out ->
-                Crypto.encrypt(key, p.name, null, { openOriginal(p) }, out, folder = destFolder)
+                Crypto.encrypt(
+                    key,
+                    p.name,
+                    p.dateModified.takeIf { it > 0L },
+                    { openOriginal(p) },
+                    out,
+                    folder = destFolder,
+                    delivery = delivery,
+                )
             }
             if (!tmp.renameTo(dest)) throw IOException("could not stage ${p.name}")
             db.setStage(p.mediaId, dest.length())

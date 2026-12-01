@@ -3,6 +3,7 @@ package dev.cloudwind.app
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -75,10 +76,14 @@ class SendToPcActivity : ComponentActivity() {
     @Volatile
     private var handOffToBackground = false
 
+    @Volatile
+    private var transferSettled = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val delivery = SendDelivery.fromComponentName(intent?.component?.className)
         val uris = intent?.let(SendQueue::extractUris).orEmpty()
+        val mimeHint = intent?.type
         val sharedText = if (uris.isEmpty()) intent?.getStringExtra(Intent.EXTRA_TEXT)?.takeIf { it.isNotBlank() } else null
 
         setContent {
@@ -86,8 +91,10 @@ class SendToPcActivity : ComponentActivity() {
                 SendSheetHost(
                     delivery = delivery,
                     uris = uris,
+                    mimeHint = mimeHint,
                     sharedText = sharedText,
                     shouldStop = { handOffToBackground },
+                    onSettled = { transferSettled = true },
                     onBackground = {
                         handOffToBackground = true
                         SendScheduler.enqueueBackground(applicationContext)
@@ -96,15 +103,27 @@ class SendToPcActivity : ComponentActivity() {
                         overridePendingTransition(0, 0)
                     },
                     onOpenApp = {
+                        transferSettled = true
                         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                         finish()
                     },
                     onDismiss = {
+                        transferSettled = true
                         finish()
                         @Suppress("DEPRECATION")
                         overridePendingTransition(0, 0)
                     },
                 )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!isChangingConfigurations && !transferSettled && !handOffToBackground) {
+            handOffToBackground = true
+            if (SendQueue(applicationContext).list().isNotEmpty()) {
+                SendScheduler.enqueueBackground(applicationContext)
             }
         }
     }
@@ -123,8 +142,10 @@ private sealed interface SheetPhase {
 private fun SendSheetHost(
     delivery: SendDelivery,
     uris: List<android.net.Uri>,
+    mimeHint: String?,
     sharedText: String?,
     shouldStop: () -> Boolean,
+    onSettled: () -> Unit,
     onBackground: () -> Unit,
     onOpenApp: () -> Unit,
     onDismiss: () -> Unit,
@@ -132,16 +153,23 @@ private fun SendSheetHost(
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val scope = rememberCoroutineScope()
     var visible by remember { mutableStateOf(false) }
+    var closing by remember { mutableStateOf(false) }
     var phase by remember { mutableStateOf<SheetPhase>(SheetPhase.Preparing) }
     var attempt by remember { mutableStateOf(0) }
     var stagedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     fun closeSmoothly(handOff: Boolean = false) {
+        if (closing) return
+        closing = true
         scope.launch {
             visible = false
             delay(200L)
             if (handOff) onBackground() else onDismiss()
         }
+    }
+
+    BackHandler {
+        closeSmoothly(handOff = phase is SheetPhase.Preparing || phase is SheetPhase.Sending)
     }
 
     LaunchedEffect(Unit) {
@@ -151,10 +179,12 @@ private fun SendSheetHost(
     LaunchedEffect(attempt) {
         if (SecureStore(ctx).loadPairing() == null) {
             phase = SheetPhase.NotPaired
+            onSettled()
             return@LaunchedEffect
         }
         if (uris.isEmpty() && sharedText.isNullOrBlank()) {
             phase = SheetPhase.Error("Nothing to send")
+            onSettled()
             return@LaunchedEffect
         }
 
@@ -166,7 +196,7 @@ private fun SendSheetHost(
                 val staged = mutableListOf<SendJob>()
                 try {
                     if (uris.isNotEmpty()) {
-                        for (u in uris) staged += queue.stageUri(ctx, u, null, delivery)
+                        for (u in uris) staged += queue.stageUri(ctx, u, mimeHint, delivery)
                     } else if (!sharedText.isNullOrBlank()) {
                         staged += queue.stageText(sharedText, delivery)
                     }
@@ -177,7 +207,10 @@ private fun SendSheetHost(
                 }
             }
         }
-        if (jobs.isEmpty()) return@LaunchedEffect
+        if (jobs.isEmpty()) {
+            if (stagedIds.isEmpty()) onSettled()
+            return@LaunchedEffect
+        }
         stagedIds = jobs.map { it.id }.toSet()
 
         val names = jobs.map { it.name }
@@ -204,7 +237,10 @@ private fun SendSheetHost(
         if (shouldStop()) return@LaunchedEffect
 
         phase = when (result) {
-            SendRunner.Result.NotPaired -> SheetPhase.NotPaired
+            SendRunner.Result.NotPaired -> {
+                onSettled()
+                SheetPhase.NotPaired
+            }
             is SendRunner.Result.Sent -> {
                 val viaDirect = result.directCount > 0 && result.cloudCount == 0
                 val title = when {
@@ -218,13 +254,18 @@ private fun SendSheetHost(
                     else -> "Arrives when PC is on"
                 }
                 if (result.remaining > 0) SendScheduler.enqueueBackground(ctx)
+                onSettled()
                 SheetPhase.Done(title, caption, viaDirect)
             }
             is SendRunner.Result.QueuedOffline -> {
                 SendScheduler.enqueueBackground(ctx)
+                onSettled()
                 SheetPhase.Queued("Sends automatically when online")
             }
-            is SendRunner.Result.Failed -> SheetPhase.Error(result.message)
+            is SendRunner.Result.Failed -> {
+                if (queue.list().none { it.id in stagedIds }) onSettled()
+                SheetPhase.Error(result.message)
+            }
         }
 
         if (phase is SheetPhase.Done) {
@@ -254,7 +295,7 @@ private fun SendSheetHost(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
             ) {
-                closeSmoothly(handOff = phase is SheetPhase.Sending)
+                closeSmoothly(handOff = phase is SheetPhase.Preparing || phase is SheetPhase.Sending)
             },
         contentAlignment = Alignment.BottomCenter,
     ) {

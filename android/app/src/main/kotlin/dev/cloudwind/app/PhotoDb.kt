@@ -5,7 +5,7 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-/** One row per photo/video the app tracks. States: pending -> uploaded -> synced, or skipped (too large). */
+/** One row per backed-up item (photo/video or non-media file). States: pending -> uploaded -> synced, or skipped. */
 data class Photo(
     val mediaId: Long,
     val isVideo: Boolean,
@@ -15,15 +15,28 @@ data class Photo(
     val objectId: String,
     val uploadedAt: Long?,
     val syncedAt: Long?,
-    /** Folder the file lives in, e.g. "DCIM/Camera/". Drives the cloud-OK / Home-only policy. */
+    /** Folder the file lives in, e.g. "DCIM/Camera/" or "Documents". Drives the cloud-OK / Home-only policy. */
     val relPath: String = "",
     /** Cached SHA-256 of the file's bytes (computed when a direct transfer needs it). */
     val sha256: String? = null,
-    /** Last modified time from MediaStore (epoch seconds); 0 for legacy pre-v4 rows. */
+    /** Last modified time (epoch seconds); 0 for legacy pre-v4 rows. */
     val dateModified: Long = 0,
-    /** Non-null only for files read via SAF (e.g. inside `.nomedia` folders); null for normal MediaStore items. */
+    /** Non-null only for files read via SAF; null for MediaStore or direct filesystem items. */
     val docUri: String? = null,
-)
+    /** `"media"` (default photo/video library) or `"files"` (non-media Files Backup). */
+    val kind: String = KIND_MEDIA,
+    /** Absolute filesystem path for Files Backup items read under All Files Access. */
+    val filePath: String? = null,
+    /** Nested subfolder path inside `relPath` for Files Backup (e.g. `"Work/2026"`). */
+    val subPath: String? = null,
+) {
+    val isFileBackup: Boolean get() = kind == KIND_FILES
+
+    companion object {
+        const val KIND_MEDIA = "media"
+        const val KIND_FILES = "files"
+    }
+}
 
 data class FolderStats(
     val path: String,
@@ -39,9 +52,12 @@ data class Counts(
     val syncedBytes: Long = 0, val pendingBytes: Long = 0,
     /** Items the inbox will never accept (over the per-file limit). */
     val skipped: Int = 0,
+    /** Synced MediaStore photos/videos that Android's Trash prompt can safely free from this phone. */
+    val freeableCount: Int = synced,
+    val freeableBytes: Long = syncedBytes,
 )
 
-class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "photos.db", null, 6) {
+class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "photos.db", null, 8) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
             """CREATE TABLE photos (
@@ -60,7 +76,10 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
                 sha256 TEXT,
                 hash_size INTEGER,
                 date_modified INTEGER NOT NULL DEFAULT 0,
-                doc_uri TEXT
+                doc_uri TEXT,
+                kind TEXT NOT NULL DEFAULT 'media',
+                file_path TEXT,
+                sub_path TEXT
             )""",
         )
         db.execSQL("CREATE INDEX photos_state ON photos(state)")
@@ -135,9 +154,16 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
                 WHERE state IN ('uploaded', 'synced')""",
             )
         }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE photos ADD COLUMN kind TEXT NOT NULL DEFAULT 'media'")
+            db.execSQL("ALTER TABLE photos ADD COLUMN file_path TEXT")
+        }
+        if (oldVersion < 8) {
+            db.execSQL("ALTER TABLE photos ADD COLUMN sub_path TEXT")
+        }
     }
 
-    /** Adds a row if this media item isn't tracked yet. The object id is fixed up front so retries are idempotent. */
+    /** Adds a row if this media/file item isn't tracked yet. The object id is fixed up front so retries are idempotent. */
     fun addIfNew(
         mediaId: Long,
         isVideo: Boolean,
@@ -147,18 +173,24 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         relPath: String = "DCIM/",
         dateModified: Long = 0,
         docUri: String? = null,
+        kind: String = Photo.KIND_MEDIA,
+        filePath: String? = null,
+        subPath: String? = null,
     ): Boolean {
         val v = ContentValues().apply {
             put("media_id", mediaId); put("is_video", if (isVideo) 1 else 0)
             put("name", name); put("size", size); put("object_id", objectId); put("rel_path", relPath)
             put("date_modified", dateModified)
             if (docUri != null) put("doc_uri", docUri)
+            put("kind", kind)
+            if (filePath != null) put("file_path", filePath)
+            if (!subPath.isNullOrBlank()) put("sub_path", subPath)
         }
         return writableDatabase.insertWithOnConflict("photos", null, v, SQLiteDatabase.CONFLICT_IGNORE) != -1L
     }
 
     /**
-     * Insert a new item or react to an in-place edit detected via MediaStore `GENERATION_MODIFIED` or SAF scan.
+     * Insert a new item or react to an in-place edit detected via MediaStore `GENERATION_MODIFIED`, SAF, or File scan.
      * Returns true if the item is newly added or re-queued/refreshed for backup.
      */
     fun upsertScanned(
@@ -170,49 +202,73 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         newObjectId: String,
         relPath: String = "DCIM/",
         docUri: String? = null,
+        kind: String = Photo.KIND_MEDIA,
+        filePath: String? = null,
+        subPath: String? = null,
     ): Boolean {
         val db = writableDatabase
         val existing = db.rawQuery(
-            "SELECT state, size, date_modified FROM photos WHERE media_id=?",
+            "SELECT state, size, date_modified, sub_path, file_path, doc_uri FROM photos WHERE media_id=?",
             arrayOf(mediaId.toString()),
         ).use { c ->
-            if (c.moveToFirst()) Triple(c.getString(0), c.getLong(1), c.getLong(2)) else null
+            if (c.moveToFirst()) {
+                val oldSub = if (c.isNull(3)) null else c.getString(3)
+                val oldFile = if (c.isNull(4)) null else c.getString(4)
+                val oldDoc = if (c.isNull(5)) null else c.getString(5)
+                ExistingRow(c.getString(0), c.getLong(1), c.getLong(2), oldSub, oldFile, oldDoc)
+            } else null
         }
+        val cleanSub = subPath?.takeIf { it.isNotBlank() }
         if (existing == null) {
-            return addIfNew(mediaId, isVideo, name, size, newObjectId, relPath, dateModified, docUri)
+            return addIfNew(mediaId, isVideo, name, size, newObjectId, relPath, dateModified, docUri, kind, filePath, cleanSub)
         }
-        val (state, oldSize, oldMod) = existing
+        val (state, oldSize, oldMod, oldSub, oldFile, oldDoc) = existing
         return when (EditDetector.classify(state, oldSize, oldMod, size, dateModified)) {
             ScanAction.KEEP -> {
-                // Backfill date_modified on legacy pre-v4 rows without triggering a re-upload.
+                // Backfill metadata or access source (SAF <-> All Files Access) without re-uploading.
                 if (oldMod == 0L && dateModified > 0L) {
                     db.execSQL("UPDATE photos SET date_modified=? WHERE media_id=?", arrayOf(dateModified, mediaId))
+                }
+                if (oldSub != cleanSub || oldFile != filePath || oldDoc != docUri) {
+                    db.execSQL(
+                        "UPDATE photos SET sub_path=?, file_path=?, doc_uri=? WHERE media_id=?",
+                        arrayOf(cleanSub, filePath, docUri, mediaId),
+                    )
                 }
                 false
             }
             ScanAction.REFRESH_PENDING -> {
                 db.execSQL(
-                    "UPDATE photos SET name=?, size=?, date_modified=?, rel_path=?, doc_uri=?, sha256=NULL, hash_size=NULL, stage_size=NULL, resume=NULL, error=NULL WHERE media_id=?",
-                    arrayOf(name, size, dateModified, relPath, docUri, mediaId),
+                    "UPDATE photos SET name=?, size=?, date_modified=?, rel_path=?, doc_uri=?, kind=?, file_path=?, sub_path=?, sha256=NULL, hash_size=NULL, stage_size=NULL, resume=NULL, error=NULL WHERE media_id=?",
+                    arrayOf(name, size, dateModified, relPath, docUri, kind, filePath, cleanSub, mediaId),
                 )
                 true
             }
             ScanAction.REQUEUE_EDITED -> {
                 db.execSQL(
-                    "UPDATE photos SET state='pending', name=?, size=?, date_modified=?, rel_path=?, doc_uri=?, object_id=?, uploaded_at=NULL, synced_at=NULL, sha256=NULL, hash_size=NULL, stage_size=NULL, resume=NULL, error=NULL WHERE media_id=?",
-                    arrayOf(name, size, dateModified, relPath, docUri, newObjectId, mediaId),
+                    "UPDATE photos SET state='pending', name=?, size=?, date_modified=?, rel_path=?, doc_uri=?, kind=?, file_path=?, sub_path=?, object_id=?, uploaded_at=NULL, synced_at=NULL, sha256=NULL, hash_size=NULL, stage_size=NULL, resume=NULL, error=NULL WHERE media_id=?",
+                    arrayOf(name, size, dateModified, relPath, docUri, kind, filePath, cleanSub, newObjectId, mediaId),
                 )
                 true
             }
         }
     }
 
+    private data class ExistingRow(
+        val state: String,
+        val size: Long,
+        val mod: Long,
+        val sub: String?,
+        val filePath: String?,
+        val docUri: String?,
+    )
+
     /** Remove pending (not yet uploaded) items belonging to a folder that the user deselected. */
-    fun removePendingInFolder(normRelPath: String) {
+    fun removePendingInFolder(normRelPath: String, kind: String = Photo.KIND_MEDIA) {
         val withSlash = "$normRelPath/"
         writableDatabase.execSQL(
-            "DELETE FROM photos WHERE state='pending' AND (rel_path=? OR rel_path=?)",
-            arrayOf(normRelPath, withSlash),
+            "DELETE FROM photos WHERE state='pending' AND kind=? AND (rel_path=? OR rel_path=?)",
+            arrayOf(kind, normRelPath, withSlash),
         )
     }
 
@@ -223,9 +279,12 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         relPath = c.getString(8) ?: "", sha256 = if (c.isNull(9)) null else c.getString(9),
         dateModified = c.getLong(10),
         docUri = if (c.isNull(11)) null else c.getString(11),
+        kind = c.getString(12) ?: Photo.KIND_MEDIA,
+        filePath = if (c.isNull(13)) null else c.getString(13),
+        subPath = if (c.isNull(14)) null else c.getString(14),
     )
 
-    private val cols = "media_id,is_video,name,size,state,object_id,uploaded_at,synced_at,rel_path,sha256,date_modified,doc_uri"
+    private val cols = "media_id,is_video,name,size,state,object_id,uploaded_at,synced_at,rel_path,sha256,date_modified,doc_uri,kind,file_path,sub_path"
 
     /** `newestFirst` makes recent photos reach the cloud before an old backlog. */
     fun byState(state: String, limit: Int = 100_000, newestFirst: Boolean = false): List<Photo> =
@@ -271,8 +330,8 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
             buildList { while (c.moveToNext()) add(c.getString(0) to c.getInt(1)) }
         }
 
-    /** Per-folder breakdown (counts by state + total size) so the Folders tab shows live status per folder. */
-    fun folderStats(): List<FolderStats> =
+    /** Per-folder breakdown (counts by state + total size) filtered by kind (`media` or `files`). */
+    fun folderStats(kind: String = Photo.KIND_MEDIA): List<FolderStats> =
         readableDatabase.rawQuery(
             """SELECT rel_path,
                       COUNT(*),
@@ -281,9 +340,10 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
                       SUM(CASE WHEN state='synced' THEN 1 ELSE 0 END),
                       COALESCE(SUM(size), 0)
                FROM photos
+               WHERE kind=?
                GROUP BY rel_path
                ORDER BY COUNT(*) DESC, rel_path ASC""",
-            null,
+            arrayOf(kind),
         ).use { c ->
             buildList {
                 while (c.moveToNext()) {
@@ -332,19 +392,31 @@ class PhotoDb(context: Context) : SQLiteOpenHelper(context.applicationContext, "
         } finally { db.endTransaction() }
     }
 
-    fun counts(): Counts = readableDatabase.rawQuery(
-        "SELECT state, COUNT(*), COALESCE(SUM(size),0) FROM photos GROUP BY state", null,
-    ).use { c ->
-        var r = Counts()
-        while (c.moveToNext()) {
-            when (c.getString(0)) {
-                "pending" -> r = r.copy(pending = c.getInt(1), pendingBytes = c.getLong(2))
-                "uploaded" -> r = r.copy(uploaded = c.getInt(1))
-                "synced" -> r = r.copy(synced = c.getInt(1), syncedBytes = c.getLong(2))
-                "skipped" -> r = r.copy(skipped = c.getInt(1))
+    fun counts(): Counts {
+        val db = readableDatabase
+        var r = db.rawQuery(
+            "SELECT state, COUNT(*), COALESCE(SUM(size),0) FROM photos GROUP BY state", null,
+        ).use { c ->
+            var acc = Counts()
+            while (c.moveToNext()) {
+                when (c.getString(0)) {
+                    "pending" -> acc = acc.copy(pending = c.getInt(1), pendingBytes = c.getLong(2))
+                    "uploaded" -> acc = acc.copy(uploaded = c.getInt(1))
+                    "synced" -> acc = acc.copy(synced = c.getInt(1), syncedBytes = c.getLong(2))
+                    "skipped" -> acc = acc.copy(skipped = c.getInt(1))
+                }
+            }
+            acc
+        }
+        db.rawQuery(
+            "SELECT COUNT(*), COALESCE(SUM(size),0) FROM photos WHERE state='synced' AND kind=? AND doc_uri IS NULL",
+            arrayOf(Photo.KIND_MEDIA),
+        ).use { c ->
+            if (c.moveToFirst()) {
+                r = r.copy(freeableCount = c.getInt(0), freeableBytes = c.getLong(1))
             }
         }
-        r
+        return r
     }
 
     // ---- staged encrypted copy + multipart progress (so big uploads resume) -----------------

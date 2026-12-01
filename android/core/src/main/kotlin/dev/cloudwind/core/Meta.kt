@@ -16,6 +16,7 @@ data class Meta(
     companion object {
         const val DELIVERY_SAVE = "save"
         const val DELIVERY_QUICK = "quick"
+        const val DELIVERY_FILES = "files"
 
         // explicitNulls = true so `modified: null` is written, exactly like serde does.
         private val json = Json { explicitNulls = true; encodeDefaults = true; ignoreUnknownKeys = true }

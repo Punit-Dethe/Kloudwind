@@ -174,6 +174,32 @@ fun ReceiveTrayIcon(tint: Color, modifier: Modifier = Modifier.size(16.dp)) {
 }
 
 @Composable
+fun FileDocTileIcon(tint: Color, modifier: Modifier = Modifier.size(20.dp)) {
+    Canvas(modifier) {
+        val s = size.minDimension / 24f
+        val stroke = Stroke(width = 1.9f * s, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val doc = Path().apply {
+            moveTo(14f * s, 3.5f * s)
+            lineTo(7.5f * s, 3.5f * s)
+            quadraticTo(5.5f * s, 3.5f * s, 5.5f * s, 5.5f * s)
+            lineTo(5.5f * s, 18.5f * s)
+            quadraticTo(5.5f * s, 20.5f * s, 7.5f * s, 20.5f * s)
+            lineTo(16.5f * s, 20.5f * s)
+            quadraticTo(18.5f * s, 20.5f * s, 18.5f * s, 18.5f * s)
+            lineTo(18.5f * s, 8.5f * s)
+            close()
+        }
+        drawPath(doc, tint, style = stroke)
+        val fold = Path().apply {
+            moveTo(14f * s, 3.5f * s)
+            lineTo(14f * s, 8.5f * s)
+            lineTo(18.5f * s, 8.5f * s)
+        }
+        drawPath(fold, tint, style = stroke)
+    }
+}
+
+@Composable
 fun FilterCircleIcon(tint: Color, modifier: Modifier = Modifier.size(22.dp)) {
     Canvas(modifier) {
         val s = size.minDimension / 24f

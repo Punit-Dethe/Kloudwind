@@ -19,6 +19,7 @@ import dev.cloudwind.core.Crypto
 import dev.cloudwind.core.HttpError
 import dev.cloudwind.core.LanClient
 import dev.cloudwind.core.LanHint
+import dev.cloudwind.core.LanPlanItem
 import dev.cloudwind.core.LanSend
 import dev.cloudwind.core.LanUnavailable
 import dev.cloudwind.core.Meta
@@ -214,19 +215,46 @@ class SendQueue(private val dir: File) {
         job
     }
 
+    fun ensureFreeSpace(neededBytes: Long) {
+        if (neededBytes <= 0L) return
+        val reserve = 32L * 1024 * 1024 // keep at least 32 MiB free on internal storage
+        val usable = dir.usableSpace
+        if (usable > 0L && usable < neededBytes + reserve) {
+            throw IOException("Not enough free space on phone")
+        }
+    }
+
+    /** Deletes orphaned staging temp files and stale encryption temps left behind by process kills. */
+    fun cleanOrphanTemps(maxAgeMs: Long = 3_600_000L, nowMs: Long = System.currentTimeMillis()): Int = synchronized(LOCK) {
+        val files = dir.listFiles() ?: return 0
+        var deleted = 0
+        for (f in files) {
+            if (!f.isFile) continue
+            val stale = nowMs - f.lastModified() >= maxAgeMs
+            val isOrphanStage = f.name.startsWith("stage-") && f.name.endsWith(".tmp") && stale
+            val isOrphanEnc = f.name.endsWith(".enc") && stale && f.name.removeSuffix(".enc") !in inFlight
+            if ((isOrphanStage || isOrphanEnc) && f.delete()) deleted++
+        }
+        deleted
+    }
+
     fun stageUri(context: Context, uri: Uri, mimeHint: String?, delivery: SendDelivery): SendJob {
         val resolver = context.contentResolver
         var displayName: String? = null
+        var knownSize = -1L
         try {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
-                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) displayName = c.getString(idx)
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) displayName = c.getString(nameIdx)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) knownSize = c.getLong(sizeIdx)
                 }
             }
         } catch (_: Exception) {
             // Fall back to URI segment / MIME type.
         }
+        if (knownSize > 0L) ensureFreeSpace(knownSize)
         val resolvedMime = resolver.getType(uri) ?: mimeHint
         val name = SendNaming.resolveName(displayName, uri.lastPathSegment, resolvedMime)
 
@@ -278,6 +306,12 @@ class SendQueue(private val dir: File) {
 
     companion object {
         private val LOCK = Any()
+        private val inFlight = HashSet<String>()
+
+        /** Claims exclusive ownership of a queued job so SendToPcActivity and SendWorker cannot duplicate-send it. */
+        fun tryClaim(jobId: String): Boolean = synchronized(LOCK) { inFlight.add(jobId) }
+
+        fun release(jobId: String) = synchronized(LOCK) { inFlight.remove(jobId) }
 
         fun extractUris(intent: Intent): List<Uri> {
             val out = LinkedHashSet<Uri>()
@@ -331,6 +365,7 @@ class SendRunner(private val context: Context) {
         shouldStop: () -> Boolean = { false },
     ): Result {
         val pairing = store.loadPairing() ?: return Result.NotPaired
+        queue.cleanOrphanTemps()
         val jobs = queue.list().let { all -> if (onlyIds == null) all else all.filter { it.id in onlyIds } }
         if (jobs.isEmpty()) return Result.Sent(0, 0, 0)
 
@@ -349,76 +384,99 @@ class SendRunner(private val context: Context) {
 
         for ((idx, job) in jobs.withIndex()) {
             if (shouldStop()) break
-            val file = queue.fileFor(job)
-            if (!file.exists()) {
-                queue.remove(job.id)
-                continue
-            }
-
-            val (sha, size) = try {
-                file.inputStream().buffered().use { Crypto.hash(it) }
-            } catch (e: IOException) {
-                lastRetryMsg = e.message ?: "Could not read file"
-                continue
-            }
-
-            // 1. Try Direct Wi-Fi to PC first (instant, any size).
-            var delivered = false
-            if (lan != null) {
-                onProgress(idx, jobs.size, job.name, "Direct Wi-Fi")
-                try {
-                    delivered = sendDirect(lan, file, job, sha, size, shouldStop)
-                    if (delivered) {
-                        queue.remove(job.id)
-                        directCount++
+            var claimed = SendQueue.tryClaim(job.id)
+            if (!claimed) {
+                // Brief wait in case SendToPcActivity just handed off this job to SendWorker.
+                var tries = 0
+                while (!claimed && tries < 6 && !shouldStop()) {
+                    try {
+                        Thread.sleep(250)
+                    } catch (_: InterruptedException) {
+                        break
                     }
-                } catch (_: UploadInterrupted) {
-                    break
-                } catch (_: IOException) {
-                    lan = null
-                    settings.pcOnNetwork = false
+                    claimed = SendQueue.tryClaim(job.id)
+                    tries++
                 }
             }
-            if (delivered) continue
-
-            // 2. Fallback to encrypted Cloud inbox (PC picks it up whenever it turns on).
-            if (!Device.conditions(context, false).internet) {
-                lastRetryMsg = "No internet or home Wi-Fi right now"
-                continue
-            }
-            onProgress(idx, jobs.size, job.name, "Cloud inbox")
-            val enc = queue.encFileFor(job)
+            if (!claimed) continue
+            var stopBatch = false
             try {
-                enc.outputStream().buffered().use { out ->
-                    Crypto.encrypt(
-                        key = pairing.key,
-                        name = job.name,
-                        modified = job.createdAt,
-                        open = { file.inputStream().buffered() },
-                        out = out,
-                        delivery = job.delivery.wire,
-                    )
-                }
-                client.upload(job.objectId, enc, shouldStop = shouldStop)
-                enc.delete()
-                queue.remove(job.id)
-                cloudCount++
-            } catch (_: UploadInterrupted) {
-                enc.delete()
-                break
-            } catch (e: HttpError) {
-                enc.delete()
-                if (e.code == 401 || e.code == 403) {
-                    return Result.Failed("Cloudwind rejected this phone's pairing token. Pair again.")
-                }
-                if (e.isTooLarge) {
+                val file = queue.fileFor(job)
+                if (!file.exists()) {
                     queue.remove(job.id)
-                    return Result.Failed("“${job.name}” is too large for the cloud inbox. Send it on your home Wi-Fi.")
+                    continue
                 }
-                lastRetryMsg = if (e.isInboxFull) "Cloud inbox is full; waiting for your PC" else (e.message ?: "Upload failed")
-            } catch (e: IOException) {
-                enc.delete()
-                lastRetryMsg = e.message ?: "Network error"
+
+                val (sha, size) = try {
+                    file.inputStream().buffered().use { Crypto.hash(it) }
+                } catch (e: IOException) {
+                    lastRetryMsg = e.message ?: "Could not read file"
+                    continue
+                }
+
+                // 1. Try Direct Wi-Fi to PC first (instant, any size, resumable).
+                var delivered = false
+                if (lan != null) {
+                    onProgress(idx, jobs.size, job.name, "Direct Wi-Fi")
+                    try {
+                        delivered = sendDirect(lan, file, job, sha, size, shouldStop)
+                        if (delivered) {
+                            queue.remove(job.id)
+                            directCount++
+                        }
+                    } catch (_: UploadInterrupted) {
+                        stopBatch = true
+                    } catch (_: IOException) {
+                        lan = null
+                        settings.pcOnNetwork = false
+                    }
+                }
+                if (stopBatch) break
+                if (delivered) continue
+
+                // 2. Fallback to encrypted Cloud inbox (PC picks it up whenever it turns on).
+                if (!Device.conditions(context, false).internet) {
+                    lastRetryMsg = "No internet or home Wi-Fi right now"
+                    continue
+                }
+                onProgress(idx, jobs.size, job.name, "Cloud inbox")
+                val enc = queue.encFileFor(job)
+                try {
+                    queue.ensureFreeSpace(size + (size / 64) + 65_536)
+                    enc.outputStream().buffered().use { out ->
+                        Crypto.encrypt(
+                            key = pairing.key,
+                            name = job.name,
+                            modified = job.createdAt,
+                            open = { file.inputStream().buffered() },
+                            out = out,
+                            delivery = job.delivery.wire,
+                        )
+                    }
+                    client.upload(job.objectId, enc, shouldStop = shouldStop)
+                    enc.delete()
+                    queue.remove(job.id)
+                    cloudCount++
+                } catch (_: UploadInterrupted) {
+                    enc.delete()
+                    stopBatch = true
+                } catch (e: HttpError) {
+                    enc.delete()
+                    if (e.code == 401 || e.code == 403) {
+                        return Result.Failed("Cloudwind rejected this phone's pairing token. Pair again.")
+                    }
+                    if (e.isTooLarge) {
+                        queue.remove(job.id)
+                        return Result.Failed("“${job.name}” is too large for the cloud inbox. Send it on your home Wi-Fi.")
+                    }
+                    lastRetryMsg = if (e.isInboxFull) "Cloud inbox is full; waiting for your PC" else (e.message ?: "Upload failed")
+                } catch (e: IOException) {
+                    enc.delete()
+                    lastRetryMsg = e.message ?: "Network error"
+                }
+                if (stopBatch) break
+            } finally {
+                SendQueue.release(job.id)
             }
         }
 
@@ -457,6 +515,11 @@ class SendRunner(private val context: Context) {
         return null
     }
 
+    private fun queryDropResumeOffset(lan: LanClient, job: SendJob, sha: String, size: Long): Long {
+        val plan = lan.plan(listOf(LanPlanItem(job.id, sha, size, delivery = job.delivery.wire)))
+        return plan.want.firstOrNull { it.id == job.id }?.offset?.coerceIn(0L, size) ?: 0L
+    }
+
     private fun sendDirect(
         lan: LanClient,
         file: File,
@@ -465,26 +528,47 @@ class SendRunner(private val context: Context) {
         size: Long,
         shouldStop: () -> Boolean,
     ): Boolean {
-        var offset = 0L
-        repeat(3) {
-            when (
-                val r = lan.send(
-                    sha256 = sha,
-                    size = size,
-                    offset = offset,
-                    name = job.name,
-                    modified = job.createdAt,
-                    objectId = null,
-                    open = { file.inputStream().buffered() },
-                    shouldStop = shouldStop,
-                    delivery = job.delivery.wire,
-                )
-            ) {
-                is LanSend.Stored -> return true
-                is LanSend.Conflict -> offset = r.have
-                is LanSend.Progress -> offset = r.have
-                LanSend.BadHash -> offset = 0L
-                LanSend.Busy -> Thread.sleep(2000)
+        var offset = try {
+            queryDropResumeOffset(lan, job, sha, size)
+        } catch (e: LanUnavailable) {
+            throw e
+        } catch (_: IOException) {
+            0L
+        }
+        for (attempt in 0 until 4) {
+            try {
+                when (
+                    val r = lan.send(
+                        sha256 = sha,
+                        size = size,
+                        offset = offset,
+                        name = job.name,
+                        modified = job.createdAt,
+                        objectId = null,
+                        open = { file.inputStream().buffered() },
+                        shouldStop = shouldStop,
+                        delivery = job.delivery.wire,
+                    )
+                ) {
+                    is LanSend.Stored -> return true
+                    is LanSend.Conflict -> offset = r.have
+                    is LanSend.Progress -> offset = r.have
+                    LanSend.BadHash -> offset = 0L
+                    LanSend.Busy -> Thread.sleep(2000)
+                }
+            } catch (e: UploadInterrupted) {
+                throw e
+            } catch (e: LanUnavailable) {
+                throw e
+            } catch (e: IOException) {
+                if (attempt >= 3 || shouldStop()) throw e
+                try {
+                    Thread.sleep(500)
+                } catch (_: InterruptedException) {
+                    throw UploadInterrupted()
+                }
+                // Re-query the PC's partial offset so large Wi-Fi drops resume instead of falling back to Cloud.
+                offset = queryDropResumeOffset(lan, job, sha, size)
             }
         }
         throw LanUnavailable("Direct send did not finish")

@@ -65,7 +65,7 @@ sealed interface ActiveSheet {
     data object Battery : ActiveSheet
     data object PhotoAccess : ActiveSheet
     data object HomePc : ActiveSheet
-    data class FolderDetail(val folderPath: String) : ActiveSheet
+    data class FolderDetail(val folderPath: String, val isFiles: Boolean = false) : ActiveSheet
     data class HistoryItemDetail(val itemId: Long) : ActiveSheet
 }
 
@@ -138,22 +138,28 @@ fun CloudwindSheetHost(
                     },
                 )
                 is ActiveSheet.FolderDetail -> {
-                    val allFolders = ui.folders + ui.availableFolders
+                    val allFolders = if (sheet.isFiles) {
+                        ui.fileFolders + ui.availableFileFolders
+                    } else {
+                        ui.folders + ui.availableFolders
+                    }
                     val folder = allFolders.firstOrNull { it.path == sheet.folderPath }
                     if (folder != null) {
                         FolderDetailSheetContent(
                             folder = folder,
                             existingPcFolders = allFolders.filter { it.selected }.map { it.pcFolder },
                             thumbDirPath = ui.thumbDirPath,
-                            thumbFile = ui.folderThumbs[folder.path],
+                            thumbFile = if (sheet.isFiles) null else ui.folderThumbs[folder.path],
                             onToggleBackup = { enabled ->
-                                if (enabled) {
-                                    a.addFolder(folder.path)
-                                    onToast("Backing up ${folder.displayName}")
+                                if (sheet.isFiles) {
+                                    if (enabled) a.addFileFolder(folder.path) else a.removeFileFolder(folder.path)
                                 } else {
-                                    a.removeFolder(folder.path)
-                                    onToast("Stopped backing up ${folder.displayName}")
+                                    if (enabled) a.addFolder(folder.path) else a.removeFolder(folder.path)
                                 }
+                                onToast(
+                                    if (enabled) "Backing up ${folder.displayName}"
+                                    else "Stopped backing up ${folder.displayName}",
+                                )
                             },
                             onToggleHomeOnly = { homeOnly ->
                                 a.folderHomeOnly(folder.path, homeOnly)
@@ -251,7 +257,7 @@ private fun SheetIconBadge(color: Color, content: @Composable () -> Unit) {
 private fun FreeUpSheetContent(ui: UiState, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val col = CwTheme.colors
     val c = ui.counts
-    val sizeLabel = formatBytes(c.syncedBytes)
+    val sizeLabel = formatBytes(c.freeableBytes)
 
     Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
         Text(
@@ -263,7 +269,11 @@ private fun FreeUpSheetContent(ui: UiState, onDismiss: () -> Unit, onConfirm: ()
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "%,d item%s are already safe on your PC.".format(c.synced, if (c.synced == 1) "" else "s"),
+            text = "%,d photo%s %s already safe on your PC.".format(
+                c.freeableCount,
+                if (c.freeableCount == 1) "" else "s",
+                if (c.freeableCount == 1) "is" else "are",
+            ),
             fontSize = 15.sp,
             color = col.ink2,
             textAlign = TextAlign.Center,
@@ -505,13 +515,19 @@ private fun FolderDetailSheetContent(
         title = folder.displayName,
         subtitle = sub,
         icon = {
-            CachedThumbImage(
-                thumbDirPath = thumbDirPath,
-                thumbFile = thumbFile,
-                fallbackArt = thumbArtForFolder(folder.path),
-                modifier = Modifier.size(72.dp),
-                cornerRadius = 16.dp,
-            )
+            if (folder.isFiles) {
+                SheetIconBadge(col.blueTint) {
+                    FileDocTileIcon(col.blue, Modifier.size(30.dp))
+                }
+            } else {
+                CachedThumbImage(
+                    thumbDirPath = thumbDirPath,
+                    thumbFile = thumbFile,
+                    fallbackArt = thumbArtForFolder(folder.path),
+                    modifier = Modifier.size(72.dp),
+                    cornerRadius = 16.dp,
+                )
+            }
         },
     )
 
